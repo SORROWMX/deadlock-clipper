@@ -1,0 +1,14 @@
+{
+  "name": "deadlock-tiktok-clipper",
+  "version": "1.0.0",
+  "description": "Portable local Deadlock VOD kill detector and TikTok 9:16 auto-clipper",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "setup-ffmpeg": "powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

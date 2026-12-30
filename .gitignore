@@ -1,0 +1,9 @@
+data/
+bin/
+dist/
+output/
+.codegraph/
+node_modules/
+*.log
+
+.agents/
