@@ -152,6 +152,7 @@ const els = {
   matchCacheStatus: $('matchCacheStatus'),
   allowSteamToggle: $('allowSteamToggle'),
   forceRefetchToggle: $('forceRefetchToggle'),
+  visualSearchToggle: $('visualSearchToggle'),
   apiBanner: $('apiBanner'),
   apiBannerTitle: $('apiBannerTitle'),
   apiBannerBody: $('apiBannerBody'),
@@ -1065,6 +1066,7 @@ function updateAdvancedIndicator() {
   const active = Boolean(
     els.matchIdInput.value.trim() ||
       els.allowSteamToggle.checked ||
+      els.visualSearchToggle.checked ||
       els.forceRefetchToggle.checked,
   );
   els.advancedDot.hidden = !active;
@@ -1673,7 +1675,7 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
   const payload = {
     videoPath,
     mergeGapS: state.mergeGapS,
-    forceAutoDetect: !manualSteamId,
+    forceAutoDetect: !manualSteamId && els.visualSearchToggle.checked,
     allowSteam,
   };
   if (manualSteamId) payload.steamId3 = manualSteamId;
@@ -3623,6 +3625,7 @@ function bindEvents() {
   els.checkMatchCacheBtn.addEventListener('click', handleCheckMatchCache);
   els.allowSteamToggle.addEventListener('change', updateAdvancedIndicator);
   els.forceRefetchToggle.addEventListener('change', updateAdvancedIndicator);
+  els.visualSearchToggle.addEventListener('change', updateAdvancedIndicator);
 
   // Friendly API banner
   els.apiBannerCloseBtn.addEventListener('click', hideApiBanner);

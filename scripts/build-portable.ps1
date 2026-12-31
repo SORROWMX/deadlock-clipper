@@ -45,10 +45,10 @@ try {
         }
     }
 
-    $testFile = Join-Path $RootDir "test\clipper.test.js"
-    if (Test-Path -LiteralPath $testFile) {
+    $testDir = Join-Path $RootDir "test"
+    if (Test-Path -LiteralPath $testDir) {
         New-Item -ItemType Directory -Force -Path (Join-Path $pkgDir "test") | Out-Null
-        Copy-Item -LiteralPath $testFile -Destination (Join-Path $pkgDir "test\clipper.test.js")
+        Get-ChildItem -LiteralPath $testDir -File -Filter '*.test.js' | Copy-Item -Destination (Join-Path $pkgDir "test")
     }
 
     foreach ($f in @("package.json", "start.bat", "install.bat", "README.md")) {

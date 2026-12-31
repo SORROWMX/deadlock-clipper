@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, CACHE_DIR, SEGMENTS_DIR, THUMBS_DIR, PREVIEWS_DIR, ACCOUNTS_FILE, readJsonSafe, writeJsonAtomic } from './ffprobe.js';
+import { DATA_DIR, CACHE_DIR, SEGMENTS_DIR, THUMBS_DIR, PREVIEWS_DIR, ACCOUNTS_FILE, readJsonSafe, writeJsonAtomic, throwIfAborted } from './ffprobe.js';
 import { getEffectiveApiKey } from './settings.js';
 import { readStoredJson, serializeUpdates } from './json-store.js';
 
@@ -71,7 +71,7 @@ export function ensureDataDirs() {
 }
 
 function isApiCacheFilename(name) {
-  return /^(history_.*\.json|match_.*\.json|heroes\.json)$/i.test(name);
+  return /^(history_.*\.json|match_.*\.json|visual_.*\.json|heroes\.json)$/i.test(name);
 }
 
 export async function getApiCacheStats() {
@@ -161,12 +161,15 @@ function formatRateLimitMessage(waitSeconds) {
   return `Матч ещё не в кэше/S3 — упёрлись в лимит запросов к Steam (2/час с IP, или 20/час с API-ключом). ${waitText}`;
 }
 
-async function fetchJson(url, { timeoutMs = 25_000, retries = 1 } = {}) {
+async function fetchJson(url, { timeoutMs = 25_000, retries = 1, signal } = {}) {
   let host = url;
   try { host = new URL(url).host; } catch {}
 
   for (let attempt = 0; attempt <= retries; attempt++) {
+    throwIfAborted(signal);
     const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, {
@@ -189,6 +192,7 @@ async function fetchJson(url, { timeoutMs = 25_000, retries = 1 } = {}) {
       }
       return await res.json();
     } catch (err) {
+      throwIfAborted(signal);
       const isTimeout = err?.name === 'AbortError' || /operation was aborted/i.test(err?.message || '');
       if (isTimeout) {
         if (attempt < retries) continue;
@@ -200,6 +204,7 @@ async function fetchJson(url, { timeoutMs = 25_000, retries = 1 } = {}) {
       }
       throw err;
     } finally {
+      signal?.removeEventListener('abort', abort);
       clearTimeout(timer);
     }
   }
@@ -417,7 +422,8 @@ function normalizeHeroMap(raw) {
   return map;
 }
 
-export async function getHeroMap() {
+export async function getHeroMap({ signal } = {}) {
+  throwIfAborted(signal);
   if (heroMapMemCache && Object.keys(heroMapMemCache).length > 0) {
     return heroMapMemCache;
   }
@@ -431,7 +437,7 @@ export async function getHeroMap() {
 
   if (Date.now() - heroFetchFailedAt > HERO_RETRY_COOLDOWN_MS) {
     try {
-      const raw = await fetchJson(HEROES_URL, { timeoutMs: 10_000 });
+      const raw = await fetchJson(HEROES_URL, { timeoutMs: 10_000, signal });
       const map = normalizeHeroMap(raw);
       if (Object.keys(map).length > 0) {
         heroMapMemCache = { ...FALLBACK_HERO_NAMES, ...map };
@@ -439,6 +445,7 @@ export async function getHeroMap() {
         return heroMapMemCache;
       }
     } catch {
+      throwIfAborted(signal);
       heroFetchFailedAt = Date.now();
       // Fallback to stale disk cache or minimal verified names below
     }
@@ -462,7 +469,8 @@ export function getHeroName(heroId, heroMap = heroMapMemCache) {
 // Match History & Match Metadata
 // ---------------------------------------------------------------------------
 
-export async function fetchMatchHistoryInfo(steamId3, { forceRefetch = false, maxAgeMs = HISTORY_TTL_MS } = {}) {
+export async function fetchMatchHistoryInfo(steamId3, { forceRefetch = false, maxAgeMs = HISTORY_TTL_MS, signal } = {}) {
+  throwIfAborted(signal);
   const cleanId = normalizeSteamId3(steamId3);
 
   const mem = historyMemCache.get(cleanId);
@@ -484,6 +492,8 @@ export async function fetchMatchHistoryInfo(steamId3, { forceRefetch = false, ma
     const query = forceRefetch ? '?force_refetch=true' : '';
     const data = await fetchJson(`${API_BASE}/v1/players/${cleanId}/match-history${query}`, {
       timeoutMs: 20_000,
+      signal,
+      retries: forceRefetch ? 0 : 1,
     });
     const matches = Array.isArray(data) ? data : (Array.isArray(data?.matches) ? data.matches : []);
     const record = { fetchedAt: Date.now(), matches };
@@ -491,12 +501,13 @@ export async function fetchMatchHistoryInfo(steamId3, { forceRefetch = false, ma
     await writeJsonAtomic(cacheFile, record);
     return { matches, usedCache: false, stale: false, warning: null };
   } catch (err) {
+    throwIfAborted(signal);
     if (disk?.matches && Array.isArray(disk.matches)) {
       historyMemCache.set(cleanId, { fetchedAt: disk.fetchedAt || 0, matches: disk.matches });
       const warning = err?.isRateLimit
         ? `${err.message} Показаны сохранённые матчи из кэша.`
         : `Deadlock API временно недоступен — использованы сохранённые матчи из кэша.`;
-      return { matches: disk.matches, usedCache: true, stale: true, warning };
+      return { matches: disk.matches, usedCache: true, stale: true, warning, rateLimited: Boolean(err?.isRateLimit) };
     }
     throw err;
   }
@@ -507,7 +518,8 @@ export async function fetchMatchHistory(steamId3, options = {}) {
   return info.matches;
 }
 
-export async function fetchMatchMetadata(matchId, { allowSteam = false, cacheOnly = false } = {}) {
+export async function fetchMatchMetadata(matchId, { allowSteam = false, cacheOnly = false, signal } = {}) {
+  throwIfAborted(signal);
   const cleanId = String(matchId ?? '').replace(/\D+/g, '').trim();
   if (!cleanId) {
     throw new Error('Некорректный Match ID');
@@ -536,7 +548,7 @@ export async function fetchMatchMetadata(matchId, { allowSteam = false, cacheOnl
   const query = allowSteam ? '' : '?disable_steam=true';
   let data;
   try {
-    data = await fetchJson(`${API_BASE}/v1/matches/${cleanId}/metadata${query}`, { timeoutMs: 25_000 });
+    data = await fetchJson(`${API_BASE}/v1/matches/${cleanId}/metadata${query}`, { timeoutMs: 25_000, signal, retries: allowSteam ? 0 : 1 });
   } catch (err) {
     if (!allowSteam && !err?.isRateLimit && err?.status && err.status >= 400) {
       const notInS3 = new Error(

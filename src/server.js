@@ -48,7 +48,7 @@ import {
   downloadTwitchClip,
   resolveTwitchVod,
   canonicalTwitchUrl,
-  fetchSegmentForWindow,
+  warmSegmentWindow,
   getSegmentCacheStats,
   clearSegmentCaches,
   setSegmentDiskCacheMaxBytes,
@@ -576,7 +576,7 @@ async function servePreview(req, res, rawTarget, startS, endS, padS, background)
       });
     } else {
       preview = await requestPreview(keyInfo.key, async signal => {
-        const input = vodId ? (await resolveTwitchVod(rawTarget)).hlsUrl : videoPath;
+        const input = vodId ? (await resolveTwitchVod(rawTarget, { signal })).hlsUrl : videoPath;
         return generatePreviewClip({ ...opts, videoPath: input, signal });
       }, { background, signal: reader.signal });
     }
@@ -923,7 +923,7 @@ async function runBatchExport({
       percent: 1,
       message: `${labelPrefix}: получение потока Twitch VOD...`,
     });
-    const vod = await resolveTwitchVod(targetInput);
+    const vod = await resolveTwitchVod(targetInput, { signal: job.signal });
     ffmpegInput = vod.hlsUrl;
     twitchVodId = vod.vodId;
     isMpegTs = true;
@@ -985,9 +985,10 @@ async function runBatchExport({
         const ahead = clips[renderIndices[pos + exportConcurrency]];
         const aStart = Math.max(0, Number(ahead.vodStartS) || 0);
         const aDur = Math.max(1, (Number(ahead.vodEndS) || aStart + 9) - aStart);
-        fetchSegmentForWindow(twitchVodId, aStart, aDur + 0.5, { signal: job.signal })
-          .then((seg) => seg?.cleanup?.())
-          .catch(() => {});
+        warmSegmentWindow(twitchVodId, aStart, aDur + 0.5, { signal: job.signal })
+          .catch(err => {
+            if (!job.signal.aborted) console.warn('Twitch prefetch failed:', err.code || err.name);
+          });
       }
 
       emitOverall(i);
@@ -1406,37 +1407,32 @@ async function runBatchExport({
     const t = Number(url.searchParams.get('t') || 0);
     const w = Number(url.searchParams.get('w') || 480);
 
+    const vodId = extractTwitchVodId(rawTarget);
+    let videoPath;
+    try {
+      videoPath = vodId ? rawTarget : sanitizeVideoPath(rawTarget);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+      return;
+    }
+    if (res.destroyed) return;
+    const reader = new AbortController();
+    const disconnect = () => reader.abort();
+    res.once('close', disconnect);
     let thumbFile;
-    if (isTwitchVodUrl(rawTarget)) {
-      try {
-        const vod = await resolveTwitchVod(rawTarget);
-        thumbFile = await generateThumbnail({
-          videoPath: vod.hlsUrl,
-          cacheKeyBase: `twitch|${vod.vodId}`,
-          timeS: t,
-          width: w,
-          isRemote: true,
-          vodId: vod.vodId,
-        });
-      } catch (err) {
-        sendJson(res, 500, { error: err?.message || 'Ошибка генерации превью Twitch' });
-        return;
-      }
-    } else {
-      let safePath;
-      try {
-        safePath = sanitizeVideoPath(rawTarget);
-      } catch (err) {
-        sendJson(res, 400, { error: err.message });
-        return;
-      }
-      try {
-        thumbFile = await generateThumbnail({ videoPath: safePath, timeS: t, width: w });
-      } catch (err) {
-        const code = err?.code === 'ENOENT' ? 404 : 500;
-        sendJson(res, code, { error: err?.message || 'Ошибка генерации превью' });
-        return;
-      }
+    try {
+      thumbFile = await generateThumbnail({
+        videoPath, timeS: t, width: w, signal: reader.signal,
+        isRemote: Boolean(vodId), vodId, cacheKeyBase: vodId ? `twitch|${vodId}` : '',
+        resolveInput: vodId ? async signal => (await resolveTwitchVod(rawTarget, { signal })).hlsUrl : null,
+      });
+    } catch (err) {
+      if (res.destroyed) return;
+      const code = err?.code === 'ENOENT' ? 404 : err?.code === 'PREVIEW_BUSY' ? 503 : 500;
+      sendJson(res, code, { error: err?.message || 'Ошибка генерации превью' });
+      return;
+    } finally {
+      res.off('close', disconnect);
     }
     if (res.destroyed) return;
     res.once('close', pinCacheFile(thumbFile));
@@ -1594,9 +1590,14 @@ async function runBatchExport({
       sendJson(res, 400, { error: 'Укажите корректную ссылку на клип Twitch (clips.twitch.tv/... или twitch.tv/.../clip/...).' });
       return;
     }
+    if (res.destroyed) return;
+    const reader = new AbortController();
+    const disconnect = () => reader.abort();
+    res.once('close', disconnect);
     try {
-      const dl = await downloadTwitchClip(clipUrl);
-      const probed = await probeVideo(dl.filePath);
+      const dl = await downloadTwitchClip(clipUrl, { signal: reader.signal });
+      const probed = await probeVideo(dl.filePath, { signal: reader.signal, lightweight: true });
+      if (res.destroyed) return;
       const durationS = probed.durationS || dl.durationS || 30;
       const safeId = `twclip_${dl.slug}`;
       const matchId = 'clip';
@@ -1659,7 +1660,9 @@ async function runBatchExport({
       };
       sendJson(res, 200, { ok: true, cached: dl.cached, result });
     } catch (err) {
-      sendJson(res, 502, { error: err?.message || 'Не удалось скачать клип Twitch' });
+      if (!res.destroyed) sendJson(res, 502, { error: err?.message || 'Не удалось скачать клип Twitch' });
+    } finally {
+      res.off('close', disconnect);
     }
     return;
   }

@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { ROOT, DATA_DIR, SEGMENTS_DIR, resolveBinary, runProcess, createAbortError, throwIfAborted } from './ffprobe.js';
+import { pipeline } from 'node:stream/promises';
+import { Readable } from 'node:stream';
+import {
+  ROOT, DATA_DIR, SEGMENTS_DIR, resolveBinary, runProcess, createAbortError,
+  throwIfAborted, readJsonSafe, writeJsonAtomic,
+} from './ffprobe.js';
 import { getSettings, DEFAULT_SEGMENT_CACHE_MAX_MB } from './settings.js';
 
 export const YT_DLP_PATH = resolveBinary('yt-dlp.exe');
@@ -54,7 +59,87 @@ function pinSegmentPath(diskPath) {
 const vodCache = new Map();
 const playlistCache = new Map(); // vodId -> { fetchedAt, data }
 const segmentBufCache = new Map(); // segKey -> { buf, size, ts }
-const segmentInFlight = new Map(); // segKey -> shared download with independently cancelable readers
+const inFlight = new Map();
+
+// A caller cancels its own wait. The last departing caller stops the actual transfer.
+async function shareTransfer(key, signal, task) {
+  throwIfAborted(signal);
+  let transfer = inFlight.get(key);
+  if (!transfer) {
+    const controller = new AbortController();
+    transfer = { controller, readers: 0 };
+    transfer.promise = task(controller.signal).finally(() => {
+      if (inFlight.get(key) === transfer) inFlight.delete(key);
+    });
+    inFlight.set(key, transfer);
+  }
+  transfer.readers++;
+  let onAbort;
+  try {
+    if (!signal) return await transfer.promise;
+    const canceled = new Promise((_, reject) => {
+      onAbort = () => reject(createAbortError());
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    return await Promise.race([transfer.promise, canceled]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    if (--transfer.readers === 0 && inFlight.get(key) === transfer) {
+      inFlight.delete(key);
+      transfer.controller.abort();
+    }
+  }
+}
+
+function timedRequest(signal, timeoutMs) {
+  throwIfAborted(signal);
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
+  return {
+    signal: controller.signal,
+    dispose() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    },
+  };
+}
+
+const MAX_SEGMENT_TRANSFERS = 4;
+const waitingSegments = new Set();
+let activeSegments = 0;
+
+// One global FIFO for all jobs. A transfer timeout starts after admission.
+async function withSegmentSlot(signal, task) {
+  throwIfAborted(signal);
+  if (activeSegments < MAX_SEGMENT_TRANSFERS) activeSegments++;
+  else {
+    await new Promise((resolve, reject) => {
+      const admit = () => {
+        signal.removeEventListener('abort', cancel);
+        resolve();
+      };
+      const cancel = () => {
+        waitingSegments.delete(admit);
+        reject(createAbortError());
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      waitingSegments.add(admit);
+    });
+  }
+  try {
+    throwIfAborted(signal);
+    return await task();
+  } finally {
+    const next = waitingSegments.values().next().value;
+    if (next) {
+      waitingSegments.delete(next);
+      next();
+    } else activeSegments--;
+  }
+}
+
 let segmentCacheBytes = 0;
 
 export function setSegmentDiskCacheMaxBytes(maxBytes) {
@@ -82,9 +167,7 @@ async function removeOrphanSlices() {
   }
 }
 
-removeOrphanSlices().catch((err) => {
-  if (err.code !== 'ENOENT') console.warn('Temporary segment cleanup failed:', err.code);
-});
+let orphanCleanup;
 
 export function extractTwitchClipSlug(input) {
   if (!input || typeof input !== 'string') return null;
@@ -130,10 +213,9 @@ export function getFfmpegReconnectArgs(isRemote) {
   ];
 }
 
-async function fetchTwitchGql(query, variables = {}, timeoutMs = 20_000, retries = 1) {
+async function fetchTwitchGql(query, variables = {}, signal, timeoutMs = 20_000, retries = 1) {
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const request = timedRequest(signal, timeoutMs);
     try {
       const res = await fetch(TWITCH_GQL_URL, {
         method: 'POST',
@@ -143,13 +225,14 @@ async function fetchTwitchGql(query, variables = {}, timeoutMs = 20_000, retries
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         },
         body: JSON.stringify({ query, variables }),
-        signal: controller.signal,
+        signal: request.signal,
       });
       if (!res.ok) {
         throw new Error(`Twitch GQL HTTP ${res.status}`);
       }
       return await res.json();
     } catch (err) {
+      throwIfAborted(signal);
       const isTimeout = err?.name === 'AbortError' || /operation was aborted/i.test(err?.message || '');
       if (isTimeout) {
         if (attempt < retries) continue;
@@ -161,7 +244,7 @@ async function fetchTwitchGql(query, variables = {}, timeoutMs = 20_000, retries
       }
       throw err;
     } finally {
-      clearTimeout(timer);
+      request.dispose();
     }
   }
 }
@@ -221,7 +304,7 @@ function pickBestVariant(variants) {
   return scored[0].v;
 }
 
-async function resolveViaGql(vodId) {
+async function resolveViaGql(vodId, signal) {
   const query = `
     query VodInfoAndToken($id: ID!) {
       video(id: $id) {
@@ -250,7 +333,7 @@ async function resolveViaGql(vodId) {
     }
   `;
 
-  const json = await fetchTwitchGql(query, { id: String(vodId) });
+  const json = await fetchTwitchGql(query, { id: String(vodId) }, signal);
   const video = json?.data?.video;
   if (!video) {
     throw new Error(`Twitch VOD ${vodId} не найден (возможно, удалён или неверный ID).`);
@@ -272,8 +355,7 @@ async function resolveViaGql(vodId) {
   });
 
   const usherUrl = `https://usher.ttvnw.net/vod/${vodId}.m3u8?${params.toString()}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20_000);
+  const request = timedRequest(signal, 20_000);
   let m3u8Text;
   let usherStatus;
   try {
@@ -281,11 +363,12 @@ async function resolveViaGql(vodId) {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
       },
-      signal: controller.signal,
+      signal: request.signal,
     });
     usherStatus = res.status;
     m3u8Text = await res.text();
   } catch (err) {
+    throwIfAborted(signal);
     const isTimeout = err?.name === 'AbortError' || /operation was aborted/i.test(err?.message || '');
     if (isTimeout) {
       const friendly = new Error(
@@ -296,7 +379,7 @@ async function resolveViaGql(vodId) {
     }
     throw err;
   } finally {
-    clearTimeout(timer);
+    request.dispose();
   }
 
   if (usherStatus === 403 || /subscriber|forbidden/i.test(m3u8Text)) {
@@ -348,7 +431,7 @@ async function resolveViaGql(vodId) {
   };
 }
 
-async function resolveViaYtDlp(vodId) {
+async function resolveViaYtDlp(vodId, signal) {
   if (!fs.existsSync(YT_DLP_PATH)) {
     throw new Error('bin\\yt-dlp.exe не найден для резервного получения Twitch VOD.');
   }
@@ -356,7 +439,7 @@ async function resolveViaYtDlp(vodId) {
   const { stdout } = await runProcess(
     YT_DLP_PATH,
     ['--no-playlist', '--dump-json', '-f', 'best[ext=mp4]/best', url],
-    { timeoutMs: 30_000, maxBuffer: 12 * 1024 * 1024 }
+    { timeoutMs: 30_000, maxBuffer: 12 * 1024 * 1024, signal }
   );
   const info = JSON.parse(stdout);
   if (!info?.url) {
@@ -399,7 +482,8 @@ async function resolveViaYtDlp(vodId) {
   };
 }
 
-export async function resolveTwitchVod(input, { forceRefresh = false } = {}) {
+export async function resolveTwitchVod(input, { forceRefresh = false, signal = null } = {}) {
+  throwIfAborted(signal);
   const vodId = extractTwitchVodId(input) || (/^\d{6,}$/.test(String(input || '').trim()) ? String(input).trim() : null);
   if (!vodId) {
     throw new Error(`Некорректная ссылка на Twitch VOD: ${input}`);
@@ -410,15 +494,21 @@ export async function resolveTwitchVod(input, { forceRefresh = false } = {}) {
     return cached.data;
   }
 
+  return shareTransfer('vod:' + vodId, signal, shared => loadVod(vodId, shared));
+}
+
+async function loadVod(vodId, signal) {
   let data;
   try {
-    data = await resolveViaGql(vodId);
+    data = await resolveViaGql(vodId, signal);
   } catch (gqlErr) {
+    throwIfAborted(signal);
     // Only fall back to yt-dlp if GQL failed due to parsing/network/token quirk (or when yt-dlp exists)
     if (fs.existsSync(YT_DLP_PATH)) {
       try {
-        data = await resolveViaYtDlp(vodId);
+        data = await resolveViaYtDlp(vodId, signal);
       } catch (ytErr) {
+        throwIfAborted(signal);
         const msg = /подписчик|приватн|не найден|удалён/i.test(gqlErr.message)
           ? gqlErr.message
           : `${gqlErr.message} (yt-dlp: ${ytErr.message.slice(0, 140)})`;
@@ -429,6 +519,7 @@ export async function resolveTwitchVod(input, { forceRefresh = false } = {}) {
     }
   }
 
+  throwIfAborted(signal);
   vodCache.set(vodId, { fetchedAt: Date.now(), data });
   return data;
 }
@@ -668,7 +759,6 @@ async function writeSegmentToDisk(diskPath, buf) {
 
 async function downloadSegmentBuffer(vodId, seg, { signal = null } = {}) {
   throwIfAborted(signal);
-  const segUrl = seg.url;
   const cacheKey = `${vodId}:${seg.index}`;
 
   // L1: RAM LRU
@@ -678,10 +768,17 @@ async function downloadSegmentBuffer(vodId, seg, { signal = null } = {}) {
     return ramCached.buf;
   }
 
-  // L2: Persistent disk LRU
   const diskPath = getSegmentDiskPath(vodId, seg.index);
+  return shareTransfer('segment:' + cacheKey, signal, shared =>
+    readOrFetchSegment(seg.url, cacheKey, diskPath, shared));
+}
+
+async function readOrFetchSegment(segUrl, cacheKey, diskPath, signal) {
+  // L2: Persistent disk LRU. Coalesce concurrent reads, including the timestamp update.
   if (diskPath) {
+    const release = pinSegmentPath(diskPath);
     try {
+      await pendingDeletes.get(path.resolve(diskPath));
       const st = await fsp.stat(diskPath);
       if (st.isFile() && st.size >= 188) {
         const buf = await fsp.readFile(diskPath);
@@ -696,46 +793,23 @@ async function downloadSegmentBuffer(vodId, seg, { signal = null } = {}) {
       }
     } catch {
       // miss -> download
+    } finally {
+      release();
     }
   }
 
-  throwIfAborted(signal);
-  let transfer = segmentInFlight.get(cacheKey);
-  if (!transfer) {
-    const controller = new AbortController();
-    transfer = { controller, readers: 0 };
-    transfer.promise = fetchSegmentBytes(segUrl, cacheKey, diskPath, controller)
-      .finally(() => {
-        if (segmentInFlight.get(cacheKey) === transfer) segmentInFlight.delete(cacheKey);
-      });
-    segmentInFlight.set(cacheKey, transfer);
-  }
-  transfer.readers++;
-  let onAbort;
-  try {
-    if (!signal) return await transfer.promise;
-    const canceled = new Promise((_, reject) => {
-      onAbort = () => reject(createAbortError());
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-    return await Promise.race([transfer.promise, canceled]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-    if (--transfer.readers === 0 && segmentInFlight.get(cacheKey) === transfer) {
-      segmentInFlight.delete(cacheKey);
-      transfer.controller.abort();
-    }
-  }
+  return withSegmentSlot(signal, () => fetchSegmentBytes(segUrl, cacheKey, diskPath, signal));
 }
 
-async function fetchSegmentBytes(url, cacheKey, diskPath, controller) {
-  const timer = setTimeout(() => controller.abort(), 30_000);
+async function fetchSegmentBytes(url, cacheKey, diskPath, signal) {
+  const request = timedRequest(signal, 30_000);
   try {
     const res = await fetch(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-      signal: controller.signal,
+      signal: request.signal,
     });
     if (!res.ok) {
+      await res.body?.cancel();
       throw Object.assign(new Error('Segment HTTP ' + res.status), { status: res.status });
     }
     const buf = Buffer.from(await res.arrayBuffer());
@@ -744,11 +818,12 @@ async function fetchSegmentBytes(url, cacheKey, diskPath, controller) {
     await writeSegmentToDisk(diskPath, buf);
     return buf;
   } finally {
-    clearTimeout(timer);
+    request.dispose();
   }
 }
 
-export async function getTwitchSegments(vodIdInput, { refreshOnAuthError = true } = {}) {
+export async function getTwitchSegments(vodIdInput, { refreshOnAuthError = true, signal = null } = {}) {
+  throwIfAborted(signal);
   const vodId = extractTwitchVodId(vodIdInput) || String(vodIdInput || '').trim();
   if (!vodId) return null;
 
@@ -757,30 +832,34 @@ export async function getTwitchSegments(vodIdInput, { refreshOnAuthError = true 
     return cached.data;
   }
 
-  const vod = await resolveTwitchVod(vodId);
+  return shareTransfer('playlist:' + vodId, signal, shared => loadPlaylist(vodId, refreshOnAuthError, shared));
+}
+
+async function loadPlaylist(vodId, refreshOnAuthError, signal) {
+  const vod = await resolveTwitchVod(vodId, { signal });
   if (!vod?.hlsUrl) return null;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
+  const request = timedRequest(signal, 25_000);
   let text;
   try {
     const res = await fetch(vod.hlsUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
       },
-      signal: controller.signal,
+      signal: request.signal,
     });
     if (refreshOnAuthError && (res.status === 401 || res.status === 403)) {
       await res.body?.cancel();
       vodCache.delete(vodId);
-      return getTwitchSegments(vodId, { refreshOnAuthError: false });
+      return loadPlaylist(vodId, false, signal);
     }
     if (!res.ok) return null;
     text = await res.text();
   } catch {
+    throwIfAborted(signal);
     return null;
   } finally {
-    clearTimeout(timer);
+    request.dispose();
   }
 
   // Fallback cleanly to FFmpeg HLS URL if encrypted or using byte-ranges
@@ -824,11 +903,20 @@ export async function getTwitchSegments(vodIdInput, { refreshOnAuthError = true 
 
   if (segments.length === 0) return null;
   const data = { segments, totalS: cursorS };
+  throwIfAborted(signal);
   playlistCache.set(vodId, { fetchedAt: Date.now(), data });
   return data;
 }
 
-export async function fetchSegmentForWindow(vodIdInput, startS, durS, { signal = null } = {}) {
+export function warmSegmentWindow(vodId, startS, durS, { signal = null } = {}) {
+  return loadSegmentWindow(vodId, startS, durS, signal, true);
+}
+
+export function fetchSegmentForWindow(vodId, startS, durS, { signal = null } = {}) {
+  return loadSegmentWindow(vodId, startS, durS, signal, false);
+}
+
+async function loadSegmentWindow(vodIdInput, startS, durS, signal, warmOnly) {
   throwIfAborted(signal);
   const vodId = extractTwitchVodId(vodIdInput) || String(vodIdInput || '').trim();
 
@@ -837,7 +925,7 @@ export async function fetchSegmentForWindow(vodIdInput, startS, durS, { signal =
       playlistCache.delete(vodId);
       vodCache.delete(vodId);
     }
-    const pl = await getTwitchSegments(vodId, { refreshOnAuthError: !forceRefresh });
+    const pl = await getTwitchSegments(vodId, { refreshOnAuthError: !forceRefresh, signal });
     throwIfAborted(signal);
     if (!pl || !pl.segments.length) return null;
 
@@ -849,7 +937,7 @@ export async function fetchSegmentForWindow(vodIdInput, startS, durS, { signal =
 
     // Reserve the path before stat and wait out any deletion already in progress.
     const buffers = [];
-    if (covering.length === 1) {
+    if (!warmOnly && covering.length === 1) {
       const seg = covering[0];
       const diskPath = getSegmentDiskPath(vodId, seg.index);
       if (diskPath) {
@@ -882,18 +970,38 @@ export async function fetchSegmentForWindow(vodIdInput, startS, durS, { signal =
       }
     }
 
-    // Download sequentially to bound the number of open CloudFront connections.
     if (!buffers.length) {
-      for (const seg of covering) {
-        throwIfAborted(signal);
-        buffers.push(await downloadSegmentBuffer(vodId, seg, { signal }));
+      // Limit speculative work per window too. Preserve playlist order regardless of completion order.
+      const windowController = new AbortController();
+      const cancel = () => windowController.abort();
+      signal?.addEventListener('abort', cancel, { once: true });
+      let next = 0;
+      const worker = async () => {
+        while (next < covering.length) {
+          throwIfAborted(windowController.signal);
+          const index = next++;
+          const bytes = await downloadSegmentBuffer(vodId, covering[index], { signal: windowController.signal });
+          if (!warmOnly) buffers[index] = bytes;
+        }
+      };
+      try {
+        await Promise.all(Array.from({ length: Math.min(3, covering.length) }, worker));
+      } catch (error) {
+        cancel();
+        throw error;
+      } finally {
+        signal?.removeEventListener('abort', cancel);
       }
     }
     throwIfAborted(signal);
+    if (warmOnly) return true;
     const combined = buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
     if (!combined || combined.length < 188) return null;
 
     await fsp.mkdir(SEG_TMP_DIR, { recursive: true });
+    orphanCleanup ??= removeOrphanSlices().catch((err) => {
+      if (err.code !== 'ENOENT') console.warn('Temporary segment cleanup failed:', err.code);
+    });
     const tmpName = `seg_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.ts`;
     const filePath = path.join(SEG_TMP_DIR, tmpName);
     const release = pinSegmentPath(filePath);
@@ -944,10 +1052,10 @@ export async function fetchSegmentForWindow(vodIdInput, startS, durS, { signal =
  * Return timestamps of segments already present in L1 RAM or L2 disk cache
  * so HUD OCR can inspect them for 0 extra network bytes.
  */
-export async function getCachedSegmentTimes(vodIdInput) {
+export async function getCachedSegmentTimes(vodIdInput, { signal = null } = {}) {
   const vodId = extractTwitchVodId(vodIdInput) || String(vodIdInput || '').trim();
   if (!vodId) return [];
-  const pl = await getTwitchSegments(vodId);
+  const pl = await getTwitchSegments(vodId, { signal });
   if (!pl || !pl.segments.length) return [];
 
   const cachedIndices = new Set();
@@ -985,7 +1093,7 @@ export async function getCachedSegmentTimes(vodIdInput) {
 
 const CLIPS_CACHE_DIR = path.join(DATA_DIR, 'cache', 'clips');
 
-async function resolveClipViaGql(slug) {
+async function resolveClipViaGql(slug, signal) {
   const query = `query ClipInfo($slug: ID!) {
     clip(slug: $slug) {
       id
@@ -1005,7 +1113,7 @@ async function resolveClipViaGql(slug) {
     }
   }`;
 
-  const json = await fetchTwitchGql(query, { slug });
+  const json = await fetchTwitchGql(query, { slug }, signal);
   const clip = json?.data?.clip;
   if (!clip) {
     throw new Error(`Twitch клип «${slug}» не найден (возможно, удалён или неверная ссылка).`);
@@ -1046,14 +1154,49 @@ export async function downloadTwitchClip(urlInput, { signal = null } = {}) {
     throw new Error('Некорректная ссылка на клип Twitch (ожидается clips.twitch.tv/... или twitch.tv/.../clip/...).');
   }
 
+  return shareTransfer('clip:' + slug, signal, shared => loadClip(slug, shared));
+}
+
+async function loadClip(slug, signal) {
   const safeSlug = slug.replace(/[^A-Za-z0-9_-]/g, '_');
   await fsp.mkdir(CLIPS_CACHE_DIR, { recursive: true });
   const targetPath = path.join(CLIPS_CACHE_DIR, `${safeSlug}.mp4`);
 
+  const metaPath = targetPath + '.json';
+  const st = await fsp.stat(targetPath).catch(() => null);
+  const existing = st?.isFile() && st.size >= 4096;
+  if (existing) {
+    const saved = await readJsonSafe(metaPath);
+    throwIfAborted(signal);
+    if (saved?.version === 1 && saved.slug === slug && saved.size === st.size &&
+        saved.mtimeMs === st.mtimeMs && saved.meta?.clipId) {
+      return { ...saved.meta, filePath: targetPath, cached: true };
+    }
+  }
+
+  async function remember(metadata, cached) {
+    // Only persist public metadata. The signed playback URL expires and belongs in memory only.
+    const { downloadUrl, ...publicMeta } = metadata;
+    try {
+      const { size, mtimeMs } = await fsp.stat(targetPath);
+      await writeJsonAtomic(metaPath, { version: 1, slug, size, mtimeMs, meta: publicMeta });
+    } catch (error) {
+      console.warn('Twitch clip metadata cache failed:', error.code);
+    }
+    return { ...publicMeta, filePath: targetPath, cached };
+  }
+
+  const fallback = {
+    slug, clipId: slug, title: `Twitch Clip ${slug}`, channelLogin: '', channelName: '',
+    gameName: '', createdAtUtc: null, durationS: 0, qualityLabel: 'source',
+    canonicalUrl: canonicalTwitchClipUrl(slug),
+  };
   let meta = null;
   try {
-    meta = await resolveClipViaGql(slug);
+    meta = await resolveClipViaGql(slug, signal);
   } catch (gqlErr) {
+    throwIfAborted(signal);
+    if (existing) return remember(fallback, true);
     if (!fs.existsSync(YT_DLP_PATH)) throw gqlErr;
     const tmpOut = path.join(CLIPS_CACHE_DIR, `${safeSlug}.${process.pid}.${crypto.randomUUID()}.tmp.mp4`);
     try {
@@ -1064,72 +1207,55 @@ export async function downloadTwitchClip(urlInput, { signal = null } = {}) {
         '-o', tmpOut,
         canonicalTwitchClipUrl(slug),
       ], { timeoutMs: 90_000, maxBuffer: 8 * 1024 * 1024, signal });
-      if (!fs.existsSync(tmpOut) || (await fsp.stat(tmpOut)).size < 1024) {
+      if (!fs.existsSync(tmpOut) || (await fsp.stat(tmpOut)).size < 4096) {
         throw gqlErr;
       }
+      throwIfAborted(signal);
       await fsp.rename(tmpOut, targetPath);
-      return {
-        slug,
-        clipId: slug,
-        title: `Twitch Clip ${slug}`,
-        channelLogin: '',
-        channelName: '',
-        gameName: '',
-        createdAtUtc: null,
-        durationS: 0,
-        qualityLabel: 'source',
-        canonicalUrl: canonicalTwitchClipUrl(slug),
-        filePath: targetPath,
-        cached: false,
-      };
+      return remember(fallback, false);
     } catch (ytErr) {
       await fsp.unlink(tmpOut).catch(() => {});
+      await fsp.unlink(tmpOut + '.part').catch(() => {});
       if (signal?.aborted || ytErr?.code === 'JOB_CANCELLED') throw createAbortError();
       if (ytErr !== gqlErr) console.warn('Twitch clip fallback failed:', ytErr.code || ytErr.name);
       throw gqlErr;
     }
   }
 
-  try {
-    const st = await fsp.stat(targetPath);
-    if (st.isFile() && st.size >= 4096) {
-      return { ...meta, filePath: targetPath, cached: true };
-    }
-  } catch {
-    // download fresh
-  }
-
   throwIfAborted(signal);
+  if (existing) return remember(meta, true);
   const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90_000);
-  const onAbort = signal ? () => controller.abort() : null;
-  if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
-
+  const request = timedRequest(signal, 90_000);
   try {
     const fetchMedia = () => fetch(meta.downloadUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
       },
-      signal: controller.signal,
+      signal: request.signal,
     });
     let res = await fetchMedia();
     if (res.status === 401 || res.status === 403) {
       await res.body?.cancel();
       throwIfAborted(signal);
-      meta = await resolveClipViaGql(slug);
+      meta = await resolveClipViaGql(slug, request.signal);
       res = await fetchMedia();
     }
     if (!res.ok) {
+      await res.body?.cancel();
       throw new Error(`Не удалось скачать клип Twitch (HTTP ${res.status}).`);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 4096) {
+    if (!res.body) throw new Error('Пустой ответ Twitch');
+    await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmpPath, { flags: 'wx' }), {
+      signal: request.signal,
+    });
+    const { size } = await fsp.stat(tmpPath);
+    const expected = Number(res.headers.get('content-length'));
+    if (size < 4096 || (expected > 0 && !res.headers.get('content-encoding') && size !== expected)) {
       throw new Error('Скачанный файл клипа слишком мал или повреждён.');
     }
-    await fsp.writeFile(tmpPath, buf);
+    throwIfAborted(signal);
     await fsp.rename(tmpPath, targetPath);
-    return { ...meta, filePath: targetPath, cached: false };
+    return remember(meta, false);
   } catch (err) {
     await fsp.unlink(tmpPath).catch(() => {});
     if (signal?.aborted || err?.code === 'JOB_CANCELLED') throw createAbortError();
@@ -1140,7 +1266,6 @@ export async function downloadTwitchClip(urlInput, { signal = null } = {}) {
     }
     throw err;
   } finally {
-    clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    request.dispose();
   }
 }

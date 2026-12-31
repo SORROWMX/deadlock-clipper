@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { visualCache, markSampleFailed } from './visual-cache.js';
 import { BADGE_PROFILE, scoreRgbFrame } from './hud-score.js';
 import { FFMPEG_PATH, runRawStdout, probeVideo, createAbortError, throwIfAborted } from './ffprobe.js';
 import {
@@ -92,7 +93,7 @@ function scoreDeathBannerFrame(buf) {
 export async function sampleDeathBannerScore(
   videoPath,
   timeS,
-  { isRemote = false, vodId = null, signal = null } = {}
+  { isRemote = false, vodId = null, signal = null, scanS = 0 } = {}
 ) {
   throwIfAborted(signal);
   if (!fs.existsSync(FFMPEG_PATH)) {
@@ -102,7 +103,7 @@ export async function sampleDeathBannerScore(
 
   let segSlice = null;
   if (isRemote && vodId) {
-    segSlice = await fetchSegmentForWindow(vodId, safeTime, 1.5, { signal }).catch((err) => {
+    segSlice = await fetchSegmentForWindow(vodId, safeTime, scanS + 1.5, { signal }).catch((err) => {
       if (err?.code === 'JOB_CANCELLED' || signal?.aborted) throw createAbortError();
       return null;
     });
@@ -117,8 +118,10 @@ export async function sampleDeathBannerScore(
     ...getFfmpegReconnectArgs(useReconnect),
     '-ss', seekPosS.toFixed(2),
     '-i', inputPath,
-    '-frames:v', '1',
-    '-vf', `${hudCrop(0.17, 0.046, 0.732)},scale=32:16:flags=area`,
+    ...(scanS ? ['-t', String(scanS + 0.5)] : []),
+    '-frames:v', String(1 + Math.floor(scanS * 2)),
+    '-vf', (scanS ? 'fps=2:start_time=0:round=up,' : '') +
+      `${hudCrop(0.17, 0.046, 0.732)},scale=32:16:flags=area`,
     '-f', 'rawvideo',
     '-pix_fmt', 'rgb24',
     'pipe:1',
@@ -136,7 +139,15 @@ export async function sampleDeathBannerScore(
   }
 
   if (!rawBuf || rawBuf.length === 0) {
+    markSampleFailed();
     return { hit: false, score: 0, coralRatio: 0, colCoverage: 0, darkRatio: 0, unreachable: true };
+  }
+  if (scanS) {
+    const bytes = 32 * 16 * 3;
+    for (let i = 0; i < Math.floor(rawBuf.length / bytes); i++) {
+      const score = scoreDeathBannerFrame(rawBuf.subarray(i * bytes, (i + 1) * bytes));
+      if (score.hit) return { ...score, firstHitS: safeTime + i / 2 };
+    }
   }
   return scoreDeathBannerFrame(rawBuf);
 }
@@ -251,6 +262,7 @@ export async function sampleCenterBadgeScores(
   }
 
   const frameCount = rawBuf.length / FRAME_BYTES;
+  if (!Number.isInteger(frameCount) || !frameCount) markSampleFailed();
   if (!Number.isInteger(frameCount)) return [];
   const frames = [];
   for (let i = 0; i < frameCount; i++) {
@@ -842,7 +854,7 @@ export async function analyzeVod({
 
   if (isTwitch) {
     emit({ stage: 'probe', percent: 5, message: 'Получение метаданных и HLS-потока Twitch VOD...' });
-    video = await resolveTwitchVod(videoPath);
+    video = await resolveTwitchVod(videoPath, { signal });
     ffmpegInputPath = video.hlsUrl;
     displayVideoPath = video.canonicalUrl;
     sourceType = 'twitch';
@@ -854,7 +866,8 @@ export async function analyzeVod({
     displayVideoPath = video.path;
   }
 
-  const heroMap = await getHeroMap().catch(() => ({}));
+  const heroMap = await getHeroMap({ signal });
+  throwIfAborted(signal);
 
   const vodStartUtcS = video.vodStartUtcS;
   const vodStartUtc = vodStartUtcS != null ? video.creationTimeIso : null;
@@ -875,7 +888,34 @@ export async function analyzeVod({
     warnings.push('Дата создания файла не подтверждает начало трансляции. Проверьте синхронизацию клипов.');
   }
   let lastHistoryError = null;
+  let manualHistoryFailed = false;
   let ocrMatchIds = [];
+  const cachedVisual = visualCache(video, {
+    refresh: forceAutoDetect || forceRefetch, signal, onHit: () => { usedCache = true; },
+  });
+  const histories = new Map();
+  let stopDiscovery = false;
+  function historyFor(id, refresh = false) {
+    throwIfAborted(signal);
+    const key = String(id) + ':' + refresh;
+    if (!histories.has(key)) {
+      const request = fetchMatchHistoryInfo(id, { forceRefetch: refresh, signal }).then(hist => {
+        if (hist.usedCache) usedCache = true;
+        if (hist.warning && !warnings.includes(hist.warning)) warnings.push(hist.warning);
+        if (hist.rateLimited) stopDiscovery = true;
+        return findMatchesInVodWindow(hist.matches, vodStartUtcS, video.durationS);
+      });
+      histories.set(key, request);
+    }
+    return histories.get(key);
+  }
+  // The broad API window includes matches ending before the VOD. Only actual
+  // intersections are evidence for account selection or skipping OCR.
+  const overlaps = m => {
+    const start = Number(m.start_time ?? m.startTime);
+    return start < vodStartUtcS + video.durationS &&
+      start + Number(m.match_duration_s ?? m.duration_s ?? 0) >= vodStartUtcS;
+  };
 
   const twitchVodId = isTwitch ? video.vodId : null;
   const twitchChannelLogin = isTwitch ? (twitchMeta?.channelLogin || '').toLowerCase() : '';
@@ -887,6 +927,16 @@ export async function analyzeVod({
     const saved = await loadAccounts();
     const existing = saved.find((a) => a.steamId3 === cleanSteamId3);
     detectedName = existing?.name || '';
+    if (!cleanMatchId && isTwitch && vodStartUtcS != null) {
+      emit({ stage: 'history', percent: 12, message: 'Проверка истории выбранного игрока...' });
+      try {
+        matchedHistoryMatches = await historyFor(detectedSteamId3, Boolean(forceRefetch));
+      } catch (err) {
+        throwIfAborted(signal);
+        lastHistoryError = err;
+        manualHistoryFailed = true;
+      }
+    }
   }
 
   // 1.5 Instant Twitch channelLogin -> steamId3 lookup (0.001s!)
@@ -895,7 +945,7 @@ export async function analyzeVod({
     if (mapped) {
       if (cleanMatchId) {
         emit({ stage: 'fetch_match', percent: 14, message: `Загрузка метаданных матча ${cleanMatchId}...` });
-        preloadedMetadata = await fetchMatchMetadata(cleanMatchId, { allowSteam: Boolean(allowSteam) });
+        preloadedMetadata = await fetchMatchMetadata(cleanMatchId, { allowSteam: Boolean(allowSteam), signal });
         const players = Array.isArray(getMatchInfo(preloadedMetadata)?.players)
           ? getMatchInfo(preloadedMetadata).players
           : [];
@@ -907,11 +957,8 @@ export async function analyzeVod({
         }
       } else if (vodStartUtcS != null) {
         try {
-          const histInfo = await fetchMatchHistoryInfo(mapped.steamId3, { forceRefetch: Boolean(forceRefetch) });
-          if (histInfo.usedCache) usedCache = true;
-          if (histInfo.warning && !warnings.includes(histInfo.warning)) warnings.push(histInfo.warning);
-          const inWindow = findMatchesInVodWindow(histInfo.matches, vodStartUtcS, video.durationS);
-          if (inWindow.length > 0) {
+          const inWindow = await historyFor(mapped.steamId3, Boolean(forceRefetch));
+          if (inWindow.some(overlaps)) {
             detectedSteamId3 = mapped.steamId3;
             detectedName = mapped.name;
             detectionMethod = 'twitch_channel_map';
@@ -919,39 +966,43 @@ export async function analyzeVod({
             await touchAccount(mapped.steamId3);
           }
         } catch (err) {
+          throwIfAborted(signal);
           lastHistoryError = err;
+          if (err.isRateLimit) stopDiscovery = true;
         }
       }
     }
   }
 
   // 2. Check saved accounts against VOD UTC window (cached by default — zero quota waste!)
-  if (!detectedSteamId3 && !forceAutoDetect && vodStartUtcS != null && !cleanMatchId) {
+  if (!isTwitch && !detectedSteamId3 && !forceAutoDetect && vodStartUtcS != null && !cleanMatchId) {
     const accounts = await loadAccounts();
     if (accounts.length > 0) {
       emit({ stage: 'accounts', percent: 12, message: `Проверка сохранённых аккаунтов (${accounts.length})...` });
-      let bestAcc = null;
-      let bestMatches = [];
-      for (const acc of accounts) {
+      // Never spend a force_refetch quota on speculative accounts.
+      const candidates = await runWithConcurrency(accounts, 2, async acc => {
+        throwIfAborted(signal);
+        if (stopDiscovery) return null;
         try {
-          const histInfo = await fetchMatchHistoryInfo(acc.steamId3, { forceRefetch: Boolean(forceRefetch) });
-          if (histInfo.usedCache) usedCache = true;
-          if (histInfo.warning && !warnings.includes(histInfo.warning)) warnings.push(histInfo.warning);
-          const inWindow = findMatchesInVodWindow(histInfo.matches, vodStartUtcS, video.durationS);
-          if (inWindow.length > bestMatches.length) {
-            bestMatches = inWindow;
-            bestAcc = acc;
-          }
+          const matches = await historyFor(acc.steamId3);
+          return { acc, matches, count: matches.filter(overlaps).length };
         } catch (err) {
-          lastHistoryError = err;
+          throwIfAborted(signal);
+          if (err.isRateLimit) stopDiscovery = true;
+          if (!lastHistoryError?.isRateLimit) lastHistoryError = err;
+          return null;
         }
-      }
-      if (bestAcc && bestMatches.length > 0) {
-        detectedSteamId3 = bestAcc.steamId3;
-        detectedName = bestAcc.name;
+      });
+      const ranked = candidates.filter(c => c?.count).sort((a, b) => b.count - a.count);
+      // An unrelated saved player can be online at the same time as an
+      // unknown streamer. For Twitch require a matching channel or HUD ID.
+      const best = ranked[0];
+      if (best?.count >= 2 && best.count !== ranked[1]?.count) {
+        detectedSteamId3 = best.acc.steamId3;
+        detectedName = best.acc.name;
         detectionMethod = 'saved_account';
-        matchedHistoryMatches = bestMatches;
-        await touchAccount(bestAcc.steamId3);
+        matchedHistoryMatches = forceRefetch ? await historyFor(detectedSteamId3, true) : best.matches;
+        await touchAccount(detectedSteamId3);
       }
     }
   }
@@ -963,8 +1014,8 @@ export async function analyzeVod({
   if (!cleanMatchId && useHudOcr !== false && video.durationS >= 180) {
     try {
       let windows = null;
-      if (isTwitch && vodStartUtcS != null && matchedHistoryMatches.length > 0) {
-        const covered = matchedHistoryMatches
+      if (isTwitch && vodStartUtcS != null && matchedHistoryMatches.some(overlaps)) {
+        const covered = matchedHistoryMatches.filter(overlaps)
           .map((m) => {
             const ms = Number(m.start_time ?? m.startTime ?? 0);
             const dur = Number(m.match_duration_s ?? m.duration_s ?? 2400);
@@ -990,15 +1041,18 @@ export async function analyzeVod({
             ? 'Умное чтение ID матчей с Twitch (только незаполненные интервалы)...'
             : 'Чтение ID матчей с экрана (МАТЧ: ...)...',
         });
-        const scan = await scanMatchIdsInVod(ffmpegInputPath, {
-          durationS: video.durationS,
-          width: video.width,
-          height: video.height,
-          isRemote: isTwitch,
-          vodId: twitchVodId,
-          windows,
-          signal,
-        });
+        const scan = await cachedVisual('ocr', windows, result =>
+          Array.isArray(result?.matchIds) && result.matchIds.length > 0 &&
+          result.matchIds.every(m => /^\d+$/.test(m?.matchId)),
+          () => scanMatchIdsInVod(ffmpegInputPath, {
+            durationS: video.durationS,
+            width: video.width,
+            height: video.height,
+            isRemote: isTwitch,
+            vodId: twitchVodId,
+            windows,
+            signal,
+          }));
         if (scan?.matchIds?.length) {
           ocrMatchIds = scan.matchIds;
         }
@@ -1015,8 +1069,9 @@ export async function analyzeVod({
     if (!preloadedMetadata) {
       emit({ stage: 'fetch_match', percent: 22, message: `Загрузка метаданных матча ${activeMatchId}...` });
       try {
-        preloadedMetadata = await fetchMatchMetadata(activeMatchId, { allowSteam: Boolean(allowSteam) });
+        preloadedMetadata = await fetchMatchMetadata(activeMatchId, { allowSteam: Boolean(allowSteam), signal });
       } catch (err) {
+        throwIfAborted(signal);
         if (cleanMatchId) throw err;
         preloadedMetadata = null;
       }
@@ -1039,14 +1094,18 @@ export async function analyzeVod({
     }
 
     if (preloadedMetadata && (!detectedSteamId3 || forceAutoDetect)) {
-      const visual = await detectPlayerByKillBadge(ffmpegInputPath, preloadedMetadata, vodStartUtcS, {
-        vodDurationS: video.durationS,
-        heroMap,
-        isRemote: isTwitch,
-        vodId: twitchVodId,
-        signal,
-        onProgress: emit,
-      });
+      const players = getMatchInfo(preloadedMetadata)?.players || [];
+      const visual = await cachedVisual('player:' + activeMatchId,
+        [getMatchInfo(preloadedMetadata)?.start_time, players.map(p => [p.account_id, p.hero_id, p.death_details])],
+        value => Boolean(value?.accountId && players.some(p => String(p.account_id) === String(value.accountId))),
+        () => detectPlayerByKillBadge(ffmpegInputPath, preloadedMetadata, vodStartUtcS, {
+          vodDurationS: video.durationS,
+          heroMap,
+          isRemote: isTwitch,
+          vodId: twitchVodId,
+          signal,
+          onProgress: emit,
+        }));
       if (visual) {
         detectedSteamId3 = visual.accountId;
         detectedName = visual.heroName ? `${visual.heroName} (авто)` : '';
@@ -1105,15 +1164,15 @@ export async function analyzeVod({
   if (cleanMatchId) {
     matchIds = [cleanMatchId];
   } else {
-    if (matchedHistoryMatches.length === 0) {
+    if (manualHistoryFailed) {
+      if (!ocrMatchIds.length) throw lastHistoryError;
+      warnings.push('История игрока недоступна. Проверены только распознанные на экране матчи.');
+    } else if (matchedHistoryMatches.length === 0) {
       emit({ stage: 'history', percent: 25, message: `Загрузка истории матчей Steam ID3 ${detectedSteamId3}...` });
-      const histInfo = await fetchMatchHistoryInfo(detectedSteamId3, { forceRefetch: Boolean(forceRefetch) });
-      if (histInfo.usedCache) usedCache = true;
-      if (histInfo.warning && !warnings.includes(histInfo.warning)) warnings.push(histInfo.warning);
       if (vodStartUtcS == null) {
         throw new Error('В видео отсутствует метка времени timed_id3 UTC — укажите Match ID вручную.');
       }
-      matchedHistoryMatches = findMatchesInVodWindow(histInfo.matches, vodStartUtcS, video.durationS);
+      matchedHistoryMatches = await historyFor(detectedSteamId3, Boolean(forceRefetch));
     }
     matchIds = matchedHistoryMatches.map((m) => String(m.match_id ?? m.matchId)).filter(Boolean);
     // Merge any additional match IDs read straight from the bottom-right HUD ("МАТЧ: ...")
@@ -1134,6 +1193,8 @@ export async function analyzeVod({
 
   const matchesOut = [];
   const totalMatches = matchIds.length;
+  let nextMetadata;
+  const loadMetadata = id => fetchMatchMetadata(id, { allowSteam: Boolean(allowSteam), signal });
 
   for (let i = 0; i < totalMatches; i++) {
     throwIfAborted(signal);
@@ -1154,7 +1215,15 @@ export async function analyzeVod({
       metadata = preloadedMetadata;
     } else {
       try {
-        metadata = await fetchMatchMetadata(mId, { allowSteam: Boolean(allowSteam) });
+        if (nextMetadata?.id === mId) {
+          const pending = nextMetadata;
+          nextMetadata = null;
+          const result = await pending.promise;
+          if (result.error) throw result.error;
+          metadata = result.metadata;
+        } else {
+          metadata = await loadMetadata(mId);
+        }
       } catch (err) {
         if (err?.code === 'NOT_IN_S3' && !cleanMatchId) {
           // Only warn for confirmed match-history IDs; silently drop OCR glare guesses not in S3
@@ -1173,41 +1242,43 @@ export async function analyzeVod({
       continue;
     }
 
+    // Only overlap the next S3 read with this match's visual work. Paid
+    // Steam requests must wait until the corresponding match is reached.
+    const nextId = matchIds[i + 1];
+    if (!allowSteam && nextId && !(nextId === activeMatchId && preloadedMetadata)) {
+      nextMetadata = {
+        id: nextId,
+        promise: loadMetadata(nextId).then(metadata => ({ metadata }), error => ({ error })),
+      };
+    }
+
     const startTimeUtcS = Number(info.start_time || 0);
-    const calibration = await calibrateMatchOffset(
-      ffmpegInputPath,
-      kills,
-      startTimeUtcS,
-      vodStartUtcS,
-      {
-        vodDurationS: video.durationS,
-        preMatchEstimateS: DEFAULT_PRE_MATCH_ESTIMATE_S,
-        isRemote: isTwitch,
-        vodId: twitchVodId,
-        searchRadiusS: isTwitch ? 5 : 22,
-        maxKills: isTwitch ? 3 : 5,
-        signal,
+    const timing = await cachedVisual(
+      'timing:' + mId + ':' + detectedSteamId3,
+      [startTimeUtcS, kills, player.death_details],
+      result => result?.calibration?.calibrated && Number.isFinite(result.calibration.offsetS) &&
+        Array.isArray(result.offsetTable) && result.offsetTable.length > 0 &&
+        result.offsetTable.every(row => Number.isFinite(row?.offsetS) && Number.isFinite(row?.fromGameTimeS)) &&
+        Array.isArray(result.killsWithOffsets) && result.killsWithOffsets.every(k =>
+          Number.isFinite(k?.gameTimeS) && Number.isFinite(k?.resolvedOffsetS)),
+      async () => {
+        const options = { vodDurationS: video.durationS, isRemote: isTwitch, vodId: twitchVodId, signal };
+        const calibration = await calibrateMatchOffset(
+          ffmpegInputPath, kills, startTimeUtcS, vodStartUtcS,
+          { ...options, preMatchEstimateS: DEFAULT_PRE_MATCH_ESTIMATE_S,
+            searchRadiusS: isTwitch ? 5 : 22, maxKills: isTwitch ? 3 : 5 }
+        );
+        const offsetTable = await calibratePauseOffsetTable(ffmpegInputPath, player, calibration.offsetS, options);
+        const killsWithOffsets = await resolveKillsWithPauseTable(
+          ffmpegInputPath, kills, offsetTable, calibration.offsetS, options
+        );
+        return { calibration, offsetTable, killsWithOffsets };
       }
     );
-
+    const { calibration, offsetTable, killsWithOffsets } = timing;
     if (!calibration.calibrated) {
       warnings.push(`Матч #${mId}: визуальная синхронизация не подтверждена. Начальное смещение ${calibration.offsetS} с, проверьте таймкоды.`);
     }
-    const offsetTable = await calibratePauseOffsetTable(
-      ffmpegInputPath,
-      player,
-      calibration.offsetS,
-      { vodDurationS: video.durationS, isRemote: isTwitch, vodId: twitchVodId, signal }
-    );
-
-    const killsWithOffsets = await resolveKillsWithPauseTable(
-      ffmpegInputPath,
-      kills,
-      offsetTable,
-      calibration.offsetS,
-      { isRemote: isTwitch, vodId: twitchVodId, vodDurationS: video.durationS, signal }
-    );
-
     const clips = mergeKillsIntoClips(killsWithOffsets, {
       matchId: mId,
       offsetS: calibration.offsetS,
@@ -1353,10 +1424,14 @@ export async function calibratePauseOffsetTable(
     }
 
     if (foundDelta != null) {
-      // Binary search between [lo, hi] for the exact second "До возрождения:" turns ON (±1s accuracy, ~4 probes!)
+      // The preceding probe was negative. Decode just this interval once at 2 Hz.
       let hi = currentOffsetS + foundDelta + sampleGt;
-      let lo = Math.max(0, currentOffsetS + d.gameTimeS - 2);
-      while (hi - lo > 1.0) {
+      let lo = hi - stepS;
+      const scan = await sampleDeathBannerScore(videoPath, lo, { isRemote, vodId, signal, scanS: stepS });
+      const foundOnset = scan.hit && scan.firstHitS > lo;
+      if (foundOnset) hi = scan.firstHitS;
+      // Keep accurate seeks as a fallback for truncated or discontinuous streams.
+      while (!foundOnset && hi - lo > 1.0) {
         throwIfAborted(signal);
         const mid = (lo + hi) / 2;
         const s = await sampleDeathBannerScore(videoPath, mid, { isRemote, vodId, signal });

@@ -3,6 +3,8 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { createPreviewQueue } from './preview-queue.js';
 import { FFMPEG_PATH, THUMBS_DIR, PREVIEWS_DIR, probeEncoders, runProcess, createAbortError, throwIfAborted, publishMedia } from './ffprobe.js';
 import { ensureDataDirs } from './deadlock-api.js';
 import { getFfmpegReconnectArgs, fetchSegmentForWindow } from './twitch-vod.js';
@@ -42,7 +44,7 @@ export const PRESETS = [
   },
 ];
 
-const thumbInFlight = new Map();
+const requestThumbnail = createPreviewQueue({ concurrency: 2, maxWaiting: 96 });
 const MAX_PREVIEW_FILES = 30;
 const PREVIEW_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_THUMB_FILES = 400;
@@ -263,12 +265,6 @@ export function buildExportArgs({
   return args;
 }
 
-function parseFfmpegTimeSeconds(line) {
-  const m = String(line || '').match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
-  if (!m) return null;
-  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
-}
-
 export async function exportClip({
   videoPath,
   outputDir,
@@ -349,7 +345,32 @@ export async function exportClip({
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      const proc = spawn(FFMPEG_PATH, args, { windowsHide: true });
+      const proc = spawn(FFMPEG_PATH, ['-progress', 'pipe:1', '-nostats', ...args], { windowsHide: true });
+      // Bound inactivity rather than total runtime. Identical progress reports
+      // during a stalled HLS read must not reset the watchdog.
+      const idleSeconds = effectiveIsRemote ? 180 : 120;
+      let stalled = false;
+      const watchdog = setTimeout(() => {
+        if (proc.exitCode !== null || proc.signalCode !== null || abortedDuringRun) return;
+        stalled = true;
+        proc.kill('SIGKILL');
+      }, idleSeconds * 1000);
+      const counters = { frame: -1, out_time_us: -1, total_size: -1 };
+      const progress = createInterface({ input: proc.stdout });
+      progress.on('line', line => {
+        if (stalled || abortedDuringRun || settled) return;
+        const match = /^(frame|out_time_us|total_size)=(\d+)$/.exec(line);
+        if (!match) return;
+        const [, key, raw] = match;
+        const value = Number(raw);
+        if (value <= counters[key]) return;
+        counters[key] = value;
+        watchdog.refresh();
+        if (key === 'out_time_us' && onProgress) {
+          const curS = value / 1e6;
+          onProgress(Math.min(99, Math.round(curS / durationS * 100)), curS);
+        }
+      });
 
       const onAbort = signal
         ? () => {
@@ -364,19 +385,14 @@ export async function exportClip({
       }
 
       const cleanupAbort = () => {
+        clearTimeout(watchdog);
+        progress.close();
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       };
 
       proc.stderr.on('data', (chunk) => {
         const text = chunk.toString('utf8');
         stderrTail = (stderrTail + text).slice(-4000);
-        if (onProgress && !abortedDuringRun) {
-          const curS = parseFfmpegTimeSeconds(text);
-          if (curS != null) {
-            const pct = Math.min(99, Math.max(0, Math.round((curS / durationS) * 100)));
-            onProgress(pct, curS);
-          }
-        }
       });
 
       proc.on('error', (err) => {
@@ -393,6 +409,10 @@ export async function exportClip({
           reject(createAbortError());
           return;
         }
+        if (stalled) {
+          reject(Object.assign(new Error(`FFmpeg не продвигается уже ${idleSeconds} с. Экспорт клипа остановлен.`), { code: 'EXPORT_STALLED' }));
+          return;
+        }
         if (code !== 0) {
           const errLine = stderrTail.trim().split(/\r?\n/).slice(-4).join(' | ');
           reject(new Error(`FFmpeg завершился с кодом ${code}: ${errLine}`));
@@ -407,7 +427,7 @@ export async function exportClip({
     try {
       await runEncodeAttempt(tryCudaDecode);
     } catch (err) {
-      if (err?.code === 'JOB_CANCELLED' || signal?.aborted) throw err;
+      if (err?.code === 'JOB_CANCELLED' || err?.code === 'EXPORT_STALLED' || signal?.aborted) throw err;
       if (tryCudaDecode) {
         await fsp.unlink(tmpPath).catch(() => {});
         await runEncodeAttempt(false);
@@ -446,11 +466,12 @@ export async function exportClip({
   };
 }
 
-export async function generateThumbnail({ videoPath, cacheKeyBase = '', timeS, width = 480, isRemote = false, vodId = null }) {
+export async function generateThumbnail({
+  videoPath, cacheKeyBase = '', timeS, width = 480, isRemote = false, vodId = null,
+  signal: reader = new AbortController().signal, resolveInput = null,
+}) {
+  throwIfAborted(reader);
   ensureDataDirs();
-  if (!fs.existsSync(FFMPEG_PATH)) {
-    throw new Error(`Не найден ffmpeg.exe: ${FFMPEG_PATH}`);
-  }
 
   let inputTarget = videoPath;
   let idPart = cacheKeyBase;
@@ -479,19 +500,21 @@ export async function generateThumbnail({ videoPath, cacheKeyBase = '', timeS, w
   const existing = await fsp.stat(outPath).catch(() => null);
   if (existing && existing.isFile() && existing.size > 0) return outPath;
 
-  if (thumbInFlight.has(key)) {
-    return thumbInFlight.get(key);
-  }
-
-  const promise = (async () => {
+  return requestThumbnail(key, async signal => {
     const release = pinCacheFile(outPath);
     const tmpPath = `${outPath}.${crypto.randomUUID()}.tmp.jpg`;
     let segSlice = null;
     try {
+      // Another request may have finished between the first stat and queue admission.
+      const cached = await fsp.stat(outPath).catch(() => null);
+      if (cached?.isFile() && cached.size > 0) return outPath;
+      throwIfAborted(signal);
+      if (!fs.existsSync(FFMPEG_PATH)) throw new Error(`Не найден ffmpeg.exe: ${FFMPEG_PATH}`);
       if (isRemote && vodId) {
-        segSlice = await fetchSegmentForWindow(vodId, safeT, 1.5).catch(() => null);
+        segSlice = await fetchSegmentForWindow(vodId, safeT, 1.5, { signal });
       }
-      const effectiveInput = segSlice ? segSlice.filePath : inputTarget;
+      throwIfAborted(signal);
+      const effectiveInput = segSlice ? segSlice.filePath : resolveInput ? await resolveInput(signal) : inputTarget;
       const effectiveSeek = segSlice ? segSlice.offsetInsideS : safeT;
       const effectiveRemote = segSlice ? false : isRemote;
       const vfChain = `scale=${safeW}:-2:flags=bilinear:out_range=full,format=yuvj420p`;
@@ -513,7 +536,7 @@ export async function generateThumbnail({ videoPath, cacheKeyBase = '', timeS, w
           '-q:v', '4',
           tmpPath
         );
-        await runProcess(FFMPEG_PATH, args, { timeoutMs: effectiveRemote ? 30_000 : 20_000 });
+        await runProcess(FFMPEG_PATH, args, { timeoutMs: effectiveRemote ? 30_000 : 20_000, signal });
         const st = await fsp.stat(tmpPath).catch(() => null);
         return Boolean(st && st.size > 0);
       };
@@ -536,6 +559,7 @@ export async function generateThumbnail({ videoPath, cacheKeyBase = '', timeS, w
         throw new Error(`FFmpeg не извлёк кадр превью на t=${safeT.toFixed(1)}s`);
       }
 
+      throwIfAborted(signal);
       await fsp.rename(tmpPath, outPath);
       cleanupOldThumbs().catch(() => {});
       return outPath;
@@ -544,13 +568,9 @@ export async function generateThumbnail({ videoPath, cacheKeyBase = '', timeS, w
       throw err;
     } finally {
       release();
-      thumbInFlight.delete(key);
       if (segSlice) await segSlice.cleanup();
     }
-  })();
-
-  thumbInFlight.set(key, promise);
-  return promise;
+  }, { background: false, signal: reader });
 }
 
 const cachePins = new Map();

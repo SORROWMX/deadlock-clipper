@@ -1,5 +1,6 @@
 import { FFMPEG_PATH, createAbortError, runRawStdout } from './ffprobe.js';
 import { fetchSegmentForWindow, getCachedSegmentTimes } from './twitch-vod.js';
+import { markSampleFailed } from './visual-cache.js';
 
 function isAbortError(err) {
   return Boolean(err && (err.code === 'JOB_CANCELLED' || err.name === 'AbortError'));
@@ -269,10 +270,14 @@ async function grabCornerGray(videoPath, timeS, { width = 1280, height = 720, is
       maxBuffer: 256 * 1024,
       signal,
     });
-    if (!buf || buf.length !== STRIP_W * STRIP_H) return null;
+    if (!buf || buf.length !== STRIP_W * STRIP_H) {
+      markSampleFailed();
+      return null;
+    }
     return buf;
   } catch (err) {
     if (isAbortError(err)) throw err;
+    markSampleFailed();
     return null;
   } finally {
     if (cleanupSlice) await cleanupSlice();
@@ -440,7 +445,10 @@ async function readFramesFromSegment(videoPath, timeS, { width = 1280, height = 
   let cleanupSlice = null;
   try {
     const seg = await fetchSegmentForWindow(vodId, Math.max(0, timeS), 1, { signal });
-    if (!seg || !seg.filePath) return [];
+    if (!seg?.filePath) {
+      markSampleFailed();
+      return [];
+    }
     cleanupSlice = seg.cleanup;
 
     const cropFilter = matchIdCrop(width, height);
@@ -461,7 +469,10 @@ async function readFramesFromSegment(videoPath, timeS, { width = 1280, height = 
       maxBuffer: frameBytes * 10,
       signal,
     });
-    if (!buf || buf.length < frameBytes) return [];
+    if (!buf?.length || buf.length % frameBytes) {
+      markSampleFailed();
+      return [];
+    }
     const count = Math.floor(buf.length / frameBytes);
     const out = [];
     for (let i = 0; i < count; i++) {
@@ -472,6 +483,7 @@ async function readFramesFromSegment(videoPath, timeS, { width = 1280, height = 
     return out;
   } catch (err) {
     if (isAbortError(err)) throw err;
+    markSampleFailed();
     return [];
   } finally {
     if (cleanupSlice) await cleanupSlice();
@@ -512,7 +524,10 @@ export async function scanMatchIdsInVod(videoPath, {
   }
 
   const cachedSegs = isRemote && vodId && reuseCachedFirst
-    ? await getCachedSegmentTimes(vodId).catch(() => [])
+    ? await getCachedSegmentTimes(vodId, { signal }).catch(err => {
+        if (isAbortError(err)) throw err;
+        return [];
+      })
     : [];
 
   let reusedSegments = 0;

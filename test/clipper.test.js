@@ -6,7 +6,7 @@ import { mergeKillsIntoClips } from '../src/deadlock-api.js';
 import { canCopyVideo, pinCacheFile, clearDirCache } from '../src/exporter.js';
 import { createPreviewQueue } from '../src/preview-queue.js';
 import { readStoredJson, serializeUpdates } from '../src/json-store.js';
-import { calibrateMatchOffset } from '../src/auto-detect.js';
+import { calibrateMatchOffset, calibratePauseOffsetTable } from '../src/auto-detect.js';
 import { checkBinariesExist, FFMPEG_PATH, ROOT, publishMedia, runRawStdout } from '../src/ffprobe.js';
 
 test('parallel renders preserve existing exports and draft copies survive source edits', async t => {
@@ -111,6 +111,23 @@ test('without UTC a single event is insufficient for visual alignment', async ()
   const result = await calibrateMatchOffset('', [{ gameTimeS: 10 }], 1000, null);
   assert.equal(result.calibrated, false);
   assert.equal(result.method, 'missing_utc');
+});
+
+test('pause refinement finds the banner onset between coarse probes', async t => {
+  if (!checkBinariesExist().ffmpegExists) return t.skip('FFmpeg unavailable');
+  const dir = await mkdtemp(path.join(ROOT, 'test', 'pause-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'pause.mp4');
+  await runRawStdout(FFMPEG_PATH, [
+    '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=black:s=640x360:r=10:d=32',
+    '-vf', "drawbox=x=266:y=263:w=73:h=17:color=0xce404b:t=fill:enable='between(t,23,30)'",
+    '-c:v', 'libx264', '-preset', 'ultrafast', file,
+  ]);
+  const table = await calibratePauseOffsetTable(file, {
+    death_details: [{ game_time_s: 10, death_duration_s: 12 }],
+  }, 0, { vodDurationS: 32 });
+  assert.equal(table.length, 2);
+  assert.ok(Math.abs(table[1].offsetS - 13) <= 0.5);
 });
 
 test('two independent badges can align a recording without UTC', async t => {
