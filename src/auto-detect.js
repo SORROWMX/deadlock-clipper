@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import { visualCache, markSampleFailed } from './visual-cache.js';
-import { BADGE_PROFILE, scoreRgbFrame } from './hud-score.js';
-import { FFMPEG_PATH, runRawStdout, probeVideo, createAbortError, throwIfAborted } from './ffprobe.js';
+import { scoreKillHud, killHudOnsets } from './hud-score.js';
+import { FFMPEG_PATH, probeVideo, createAbortError, throwIfAborted } from './ffprobe.js';
+import { runAnalysisFfmpeg, runAnalysisMatches } from './analysis-pool.js';
 import {
   loadAccounts,
   saveAccount,
@@ -129,7 +130,7 @@ export async function sampleDeathBannerScore(
 
   let rawBuf;
   try {
-    rawBuf = await runRawStdout(FFMPEG_PATH, args, { signal, timeoutMs: useReconnect ? 20_000 : 10_000 });
+    rawBuf = await runAnalysisFfmpeg(FFMPEG_PATH, args, { signal, timeoutMs: useReconnect ? 20_000 : 10_000 });
   } catch (err) {
     if (signal?.aborted || err.code === 'JOB_CANCELLED') throw createAbortError();
     console.warn('[HUD] FFmpeg sample failed', err.code || err.signal);
@@ -252,7 +253,7 @@ export async function sampleCenterBadgeScores(
 
   let rawBuf;
   try {
-    rawBuf = await runRawStdout(FFMPEG_PATH, args, { signal, timeoutMs: useReconnect ? 30_000 : 12_000 });
+    rawBuf = await runAnalysisFfmpeg(FFMPEG_PATH, args, { signal, timeoutMs: useReconnect ? 30_000 : 12_000 });
   } catch (err) {
     if (signal?.aborted || err.code === 'JOB_CANCELLED') throw createAbortError();
     console.warn('[HUD] FFmpeg sample failed', err.code || err.signal);
@@ -266,7 +267,7 @@ export async function sampleCenterBadgeScores(
   if (!Number.isInteger(frameCount)) return [];
   const frames = [];
   for (let i = 0; i < frameCount; i++) {
-    const metrics = scoreRgbFrame(rawBuf, i * FRAME_BYTES, BADGE_W * BADGE_H, BADGE_PROFILE);
+    const metrics = scoreKillHud(rawBuf, i * FRAME_BYTES);
     frames.push({
       t: Math.round((safeStart + i / safeFps) * 100) / 100,
       idx: i,
@@ -274,6 +275,10 @@ export async function sampleCenterBadgeScores(
     });
   }
 
+  return normalizeBadgeWindow(frames);
+}
+
+function normalizeBadgeWindow(frames) {
   // Subtract local median baseline so warm map lighting doesn't cause false positives
   const base = median(frames.map((f) => f.score));
   for (const f of frames) {
@@ -281,6 +286,38 @@ export async function sampleCenterBadgeScores(
     f.spike = Math.max(0, f.score - base);
   }
   return frames;
+}
+
+// Keep only scores, never pixels. This map belongs to one source and one analysis.
+async function denseBadgeWindow(videoPath, start, end, opts) {
+  const { badgeCache } = opts;
+  for (const entry of badgeCache.values()) {
+    if (entry.start <= start + 0.001 && entry.end >= end - 0.001) return entry.pending;
+  }
+  const pending = sampleCenterBadgeScores(videoPath, start, end - start, 10, opts);
+  const entry = { start, end, pending };
+  if (badgeCache.size >= 48) badgeCache.delete(badgeCache.keys().next().value);
+  const key = start + ':' + end;
+  badgeCache.set(key, entry);
+  try {
+    const frames = await pending;
+    if (frames.length < Math.floor((end - start) * 10)) badgeCache.delete(key);
+    return frames;
+  } catch (err) {
+    badgeCache.delete(key);
+    throw err;
+  }
+}
+
+function badgeSlice(frames, start, end, coarse = false) {
+  const result = [];
+  for (const frame of frames) {
+    const tick = Math.round((frame.t - start) * 10);
+    // FFmpeg's fps=1 selects close to the middle of each second.
+    if (tick < 0 || frame.t >= end || (coarse && tick % 10 !== 4)) continue;
+    result.push({ ...frame, idx: result.length, t: coarse ? start + Math.floor(tick / 10) : frame.t });
+  }
+  return normalizeBadgeWindow(result);
 }
 
 async function runWithConcurrency(items, limit, worker) {
@@ -353,6 +390,7 @@ export async function calibrateMatchOffset(
     preMatchEstimateS = DEFAULT_PRE_MATCH_ESTIMATE_S,
     searchRadiusS = 22,
     maxKills = 5,
+    badgeCache = new Map(),
     isRemote = false,
     vodId = null,
     signal = null,
@@ -393,19 +431,97 @@ export async function calibrateMatchOffset(
 
   const sampledKills = pickWellSpacedKills(validKills, maxKills);
 
-  // Coarse sweep: ±searchRadiusS around estimatedOffsetS at 1 fps
-  const coarseConcurrency = 4;
-  const coarseWindows = await runWithConcurrency(sampledKills, coarseConcurrency, async (k) => {
+  const opts = { isRemote, vodId, signal, badgeCache };
+  const windows = sampledKills.map(k => {
     const expectedVodS = estimatedOffsetS + k.gameTimeS;
     const winStart = Math.max(0, expectedVodS - searchRadiusS);
-    const maxLen = Number.isFinite(vodDurationS)
-      ? Math.max(1, vodDurationS - winStart)
-      : searchRadiusS * 2 + 4;
-    const winDur = Math.min(searchRadiusS * 2 + 4, maxLen);
-    const frames = await sampleCenterBadgeScores(videoPath, winStart, winDur, 1, { isRemote, vodId, signal });
-    return { kill: k, expectedVodS, frames };
+    const end = Math.min(vodDurationS, winStart + searchRadiusS * 2 + 4);
+    return { kill: k, expectedVodS, start: winStart, end };
   });
 
+  // Detection probes are narrower than the normal search. Only trust them if
+  // independent onsets agree. Otherwise run the original full-radius search.
+  const cached = [];
+  for (const w of windows) {
+    const entry = [...badgeCache.values()].find(e =>
+      e.start <= w.expectedVodS - 3 && e.end >= w.expectedVodS + 5);
+    if (entry) cached.push({ ...w, dense: await entry.pending });
+  }
+  const strong = result => result.onsetCalibrated && result.confidence >= 0.9 && result.consistent;
+  if (hasUtc && cached.length >= 2) {
+    const reused = fit(cached);
+    if (strong(reused)) return reused;
+  }
+
+  // Bound merged reads to stay within the Twitch segment and stdout limits.
+  const groups = [];
+  for (const w of windows) {
+    const prev = groups.at(-1);
+    if (prev && prev.end >= w.start && w.end - prev.start <= (isRemote ? 40 : 150)) {
+      prev.end = Math.max(prev.end, w.end);
+      prev.items.push(w);
+    } else {
+      groups.push({ start: w.start, end: w.end, items: [w] });
+    }
+  }
+  const readGroup = async group => {
+    const dense = await denseBadgeWindow(videoPath, group.start, group.end, opts);
+    for (const w of group.items) {
+      w.dense = dense;
+      if (!dense.length || dense.at(-1).t < w.end - 0.2) {
+        w.dense = await sampleCenterBadgeScores(videoPath, w.start, w.end - w.start, 10, opts);
+      }
+    }
+  };
+  // Avoid a second wave of local probes when three independent anchors agree.
+  if (hasUtc && groups.length >= 5) {
+    const [middle] = groups.splice(Math.floor(groups.length / 2), 1);
+    const anchors = [groups.shift(), middle, groups.pop()];
+    await runWithConcurrency(anchors, 3, readGroup);
+    const first = fit(anchors.flatMap(g => g.items));
+    if (strong(first)) return first;
+  }
+  await runWithConcurrency(groups, 4, readGroup);
+  let result = fit(windows);
+  // Sparse flashes can fall entirely between the old 1 Hz samples. If the
+  // initial Twitch anchors disagree, try other kills before accepting an estimate.
+  if (isRemote && !result.onsetCalibrated && hasUtc) {
+    const remaining = validKills.filter(k => !sampledKills.includes(k) &&
+      sampledKills.every(s => Math.abs(s.gameTimeS - k.gameTimeS) >= 5));
+    const extra = pickWellSpacedKills(remaining, 4).map(kill => {
+      const expectedVodS = estimatedOffsetS + kill.gameTimeS;
+      const start = Math.max(0, expectedVodS - searchRadiusS);
+      return { kill, expectedVodS, start, end: Math.min(vodDurationS, expectedVodS + searchRadiusS + 4) };
+    });
+    await runWithConcurrency(extra, 2, w => readGroup({ ...w, items: [w] }));
+    windows.push(...extra);
+    windows.sort((a, b) => a.expectedVodS - b.expectedVodS);
+    result = fit(windows);
+  }
+  if (!result.onsetCalibrated && result.calibrated) {
+    // At search boundaries a fine probe may start before its coarse window.
+    const shift = result.offsetS - estimatedOffsetS;
+    for (const w of windows) {
+      const start = Math.max(0, w.expectedVodS + shift - 1.5);
+      if (!w.dense.length || w.dense[0].t <= start + 0.01) continue;
+      w.fine = await sampleCenterBadgeScores(videoPath, start, 5.5, 10, opts);
+    }
+    if (windows.some(w => w.fine)) return fit(windows);
+  }
+  return result;
+
+  function fit(selected) {
+    return fitBadgeWindows(selected, estimate, hasUtc, estimatedOffsetS, searchRadiusS);
+  }
+}
+
+function fitBadgeWindows(selected, estimate, hasUtc, estimatedOffsetS, searchRadiusS) {
+  const alignment = alignHudOnsets(selected, estimatedOffsetS, searchRadiusS);
+  if (alignment) return { ...estimate, ...alignment, deltaFromStartTimeS: alignment.offsetS - estimate.rawOffsetS };
+  const coarseWindows = selected.map(w => ({
+    ...w, frames: badgeSlice(w.dense, w.start, w.end, true),
+  }));
+  const { rawOffsetS } = estimate;
   const nonEmptyWindows = coarseWindows.filter((w) => w.frames.length >= 4);
   if (!nonEmptyWindows.length) return estimate;
 
@@ -432,20 +548,15 @@ export async function calibrateMatchOffset(
   // Precise onset refinement: sample 10 fps around each candidate kill and walk back from peak
   // to the FIRST frame the crimson УБИЙСТВО circle appears (>= 22% of peak, allowing 1 flicker frame).
   // Eliminates the systematic -1.3s..-2.3s early bias from wide-window shift matching.
-  const fineKills = pickWellSpacedKills(sampledKills, isRemote ? 3 : 5);
   const coarseOffsetS = estimatedOffsetS + bestCoarse.shiftS;
-  const fineFps = 10;
   const finePrePadS = 1.5;
   const finePostPadS = 4;
   const fineLen = finePrePadS + finePostPadS;
-  const fineWindows = await runWithConcurrency(fineKills, coarseConcurrency, async (k) => {
-    const expectedVodS = coarseOffsetS + k.gameTimeS;
+  const fineWindows = selected.map(w => {
+    const expectedVodS = coarseOffsetS + w.kill.gameTimeS;
     const winStart = Math.max(0, expectedVodS - finePrePadS);
-    const maxLen = Number.isFinite(vodDurationS)
-      ? Math.max(1, vodDurationS - winStart)
-      : fineLen;
-    const frames = await sampleCenterBadgeScores(videoPath, winStart, Math.min(fineLen, maxLen), fineFps, { isRemote, vodId, signal });
-    return { kill: k, expectedVodS, frames };
+    const frames = w.fine || badgeSlice(w.dense, winStart, winStart + fineLen);
+    return { expectedVodS, frames };
   });
 
   const nonEmptyFine = fineWindows.filter((w) => w.frames.length >= 6);
@@ -453,10 +564,12 @@ export async function calibrateMatchOffset(
   let bestFineAvg = bestCoarse.avgSpike;
   let bestFineHits = bestCoarse.hits;
   let onsetCalibrated = false;
+  let consistent = false;
 
   if (nonEmptyFine.length > 0) {
     const onsetDeltas = [];
     let firstAnchorS = -Infinity;
+    let weakestSpike = Infinity;
     let spikeSum = 0;
     for (const w of nonEmptyFine) {
       const frames = w.frames;
@@ -488,11 +601,15 @@ export async function calibrateMatchOffset(
       if (!hasUtc && onsetDeltas.length && w.expectedVodS - firstAnchorS < 5) continue;
       if (!onsetDeltas.length) firstAnchorS = w.expectedVodS;
       onsetDeltas.push(frames[onsetIdx].t - w.expectedVodS);
+      weakestSpike = Math.min(weakestSpike, spike);
       spikeSum += spike;
     }
 
-    if (onsetDeltas.length >= (hasUtc ? Math.min(2, sampledKills.length) : 2)) {
+    if (onsetDeltas.length >= (hasUtc ? Math.min(2, selected.length) : 2)) {
       bestFineShift = median(onsetDeltas);
+      consistent = weakestSpike >= 0.06 && onsetDeltas.length === selected.length &&
+        selected.every((w, i) => !i || w.expectedVodS - selected[i - 1].expectedVodS >= 5) &&
+        Math.max(...onsetDeltas) - Math.min(...onsetDeltas) <= 0.15;
       if (!hasUtc && onsetDeltas.filter(d => Math.abs(d - bestFineShift) <= 1).length < 2) return estimate;
       bestFineAvg = Math.max(spikeSum / onsetDeltas.length, bestCoarse.avgSpike);
       bestFineHits = Math.max(onsetDeltas.length, bestCoarse.hits);
@@ -509,6 +626,7 @@ export async function calibrateMatchOffset(
     deltaFromStartTimeS: Math.round((finalOffsetS - rawOffsetS) * 10) / 10,
     calibrated: true,
     onsetCalibrated: isOnset,
+    consistent,
     method: isOnset ? 'kill_badge_onset' : 'kill_badge_calibrated',
     confidence: Math.round(Math.min(1, bestFineAvg / 0.14) * 100) / 100,
     matchedKills: bestFineHits,
@@ -516,11 +634,40 @@ export async function calibrateMatchOffset(
   };
 }
 
+// Each independent game event gets one vote. A single flash cannot anchor two kills.
+export function alignHudOnsets(windows, estimate, radius) {
+  const votes = [];
+  for (const w of windows) {
+    if (votes.length && w.expectedVodS - votes.at(-1).time < 5) continue;
+    const deltas = killHudOnsets(w.dense).map(t => t - w.expectedVodS)
+      .filter(delta => Math.abs(delta) <= radius + 0.5);
+    if (deltas.length) votes.push({ time: w.expectedVodS, deltas });
+  }
+  if (votes.length < 2) return null;
+  const candidates = votes.flatMap(v => v.deltas).map(center => {
+    const shifts = [];
+    for (const v of votes) {
+      const closest = v.deltas.reduce((a, b) => Math.abs(a - center) <= Math.abs(b - center) ? a : b);
+      if (Math.abs(closest - center) <= 0.85) shifts.push(closest);
+    }
+    return { shift: median(shifts), n: shifts.length };
+  }).sort((a, b) => b.n - a.n || Math.abs(a.shift) - Math.abs(b.shift));
+  const best = candidates[0];
+  if (best.n < 2 || best.n * 2 <= votes.length ||
+      candidates.some(c => c.n === best.n && Math.abs(c.shift - best.shift) > 1)) return null;
+  return {
+    calibrated: true, onsetCalibrated: true, method: 'hud_onset_consensus',
+    offsetS: Math.round((estimate + best.shift) * 10) / 10,
+    matchedKills: best.n, totalCheckedKills: windows.length,
+    confidence: best.n / windows.length, consistent: best.n === windows.length,
+  };
+}
+
 export async function detectPlayerByKillBadge(
   videoPath,
   metadata,
   vodStartUtcS,
-  { vodDurationS = Infinity, heroMap = null, isRemote = false, vodId = null, signal = null, onProgress } = {}
+  { vodDurationS = Infinity, heroMap = null, isRemote = false, vodId = null, signal = null, onProgress, badgeCache = new Map() } = {}
 ) {
   throwIfAborted(signal);
   const info = getMatchInfo(metadata);
@@ -530,12 +677,18 @@ export async function detectPlayerByKillBadge(
   }
 
   const estimatedOffsetS = startTimeUtcS - vodStartUtcS + DEFAULT_PRE_MATCH_ESTIMATE_S;
+  const pauseOffsets = matchPauseTable(info.match_pauses);
+  const elapsedEvent = event => ({
+    ...event,
+    gameTimeS: event.gameTimeS + resolveOffsetFromTable(pauseOffsets, 0, event.gameTimeS),
+  });
 
   // -------------------------------------------------------------------------
   // PHASE 1: DEATH SCREEN ("До возрождения:") — near-zero false positives!
   // Respawn banner persists 10–60 full seconds; only 1 frame needed per death.
   // -------------------------------------------------------------------------
   const deathPlayers = extractAllPlayerDeaths(metadata, heroMap)
+    .map(p => ({ ...p, deaths: p.deaths.map(elapsedEvent) }))
     .filter((p) => p.deaths.length > 0)
     .sort((a, b) => b.deaths.length - a.deaths.length);
 
@@ -662,6 +815,7 @@ export async function detectPlayerByKillBadge(
   // PHASE 2: Fallback kill-badge scan (for 0-death matches or ambiguous ties)
   // -------------------------------------------------------------------------
   const players = extractAllPlayerKills(metadata, heroMap)
+    .map(p => ({ ...p, kills: p.kills.map(elapsedEvent) }))
     .filter((p) => p.kills.length > 0 && p.accountId != null)
     .sort((a, b) => b.kills.length - a.kills.length);
 
@@ -718,6 +872,10 @@ export async function detectPlayerByKillBadge(
       const winDuration = isRemote ? 9 : 24;
       const shiftRange = isRemote ? 3 : 10;
       const windows = [];
+      const probe = async (start, duration) => {
+        const dense = await denseBadgeWindow(videoPath, start, start + duration, { isRemote, vodId, signal, badgeCache });
+        return badgeSlice(dense, start, start + duration, true);
+      };
 
       if (isRemote) {
         for (let ki = 0; ki < uniquePick.length; ki++) {
@@ -726,7 +884,7 @@ export async function detectPlayerByKillBadge(
           const expectedVodS = estimatedOffsetS + k.gameTimeS;
           const winStart = Math.max(0, expectedVodS - radiusBefore);
           const maxLen = Number.isFinite(vodDurationS) ? Math.max(1, vodDurationS - winStart) : winDuration;
-          const frames = await sampleCenterBadgeScores(videoPath, winStart, Math.min(winDuration, maxLen), 1, { isRemote, vodId, signal });
+          const frames = await probe(winStart, Math.min(winDuration, maxLen));
           if (frames.length >= 4) {
             windows.push({ kill: k, expectedVodS, frames });
             const maxSpike = Math.max(...frames.map((f) => f.spike));
@@ -742,7 +900,7 @@ export async function detectPlayerByKillBadge(
           const expectedVodS = estimatedOffsetS + k.gameTimeS;
           const winStart = Math.max(0, expectedVodS - radiusBefore);
           const maxLen = Number.isFinite(vodDurationS) ? Math.max(1, vodDurationS - winStart) : winDuration;
-          const frames = await sampleCenterBadgeScores(videoPath, winStart, Math.min(winDuration, maxLen), 1, { isRemote, vodId, signal });
+          const frames = await probe(winStart, Math.min(winDuration, maxLen));
           return { kill: k, expectedVodS, frames };
         });
         for (const w of localWin) {
@@ -838,6 +996,7 @@ export async function analyzeVod({
   useHudOcr = true,
   signal = null,
   onProgress,
+  onMatch,
 }) {
   throwIfAborted(signal);
   const emit = (payload) => {
@@ -846,27 +1005,18 @@ export async function analyzeVod({
   };
 
   const isTwitch = isTwitchVodUrl(videoPath);
-  let video;
-  let ffmpegInputPath;
-  let displayVideoPath;
-  let sourceType = 'local';
-  let twitchMeta = null;
-
-  if (isTwitch) {
-    emit({ stage: 'probe', percent: 5, message: 'Получение метаданных и HLS-потока Twitch VOD...' });
-    video = await resolveTwitchVod(videoPath, { signal });
-    ffmpegInputPath = video.hlsUrl;
-    displayVideoPath = video.canonicalUrl;
-    sourceType = 'twitch';
-    twitchMeta = video.twitchMeta;
-  } else {
-    emit({ stage: 'probe', percent: 5, message: 'Чтение метаданных видео и timed_id3...' });
-    video = await probeVideo(videoPath, { signal });
-    ffmpegInputPath = video.path;
-    displayVideoPath = video.path;
-  }
-
-  const heroMap = await getHeroMap({ signal });
+  emit({ stage: 'probe', percent: 5, message: isTwitch
+    ? 'Получение метаданных и HLS-потока Twitch VOD...'
+    : 'Чтение метаданных видео и timed_id3...' });
+  const [video, heroMap] = await Promise.all([
+    isTwitch ? resolveTwitchVod(videoPath, { signal }) : probeVideo(videoPath, { signal }),
+    getHeroMap({ signal }),
+  ]);
+  const ffmpegInputPath = isTwitch ? video.hlsUrl : video.path;
+  const displayVideoPath = isTwitch ? video.canonicalUrl : video.path;
+  const sourceType = isTwitch ? 'twitch' : 'local';
+  const twitchMeta = isTwitch ? video.twitchMeta : null;
+  const badgeCache = new Map();
   throwIfAborted(signal);
 
   const vodStartUtcS = video.vodStartUtcS;
@@ -1096,9 +1246,11 @@ export async function analyzeVod({
     if (preloadedMetadata && (!detectedSteamId3 || forceAutoDetect)) {
       const players = getMatchInfo(preloadedMetadata)?.players || [];
       const visual = await cachedVisual('player:' + activeMatchId,
-        [getMatchInfo(preloadedMetadata)?.start_time, players.map(p => [p.account_id, p.hero_id, p.death_details])],
+        [getMatchInfo(preloadedMetadata)?.start_time, getMatchInfo(preloadedMetadata)?.match_pauses,
+          players.map(p => [p.account_id, p.hero_id, p.death_details])],
         value => Boolean(value?.accountId && players.some(p => String(p.account_id) === String(value.accountId))),
         () => detectPlayerByKillBadge(ffmpegInputPath, preloadedMetadata, vodStartUtcS, {
+          badgeCache,
           vodDurationS: video.durationS,
           heroMap,
           isRemote: isTwitch,
@@ -1191,15 +1343,30 @@ export async function analyzeVod({
     );
   }
 
-  const matchesOut = [];
   const totalMatches = matchIds.length;
-  let nextMetadata;
-  const loadMetadata = id => fetchMatchMetadata(id, { allowSteam: Boolean(allowSteam), signal });
+  const matchWarnings = new Array(totalMatches);
+  const makeResult = matches => ({
+    sourceType, twitchMeta, usedCache,
+    warning: [...warnings, ...matchWarnings.filter(Boolean)].join(' ') || null,
+    videoPath: displayVideoPath,
+    durationS: video.durationS,
+    width: video.width,
+    height: video.height,
+    fps: video.fps,
+    format: video.format,
+    startOffsetS: video.startTimeS,
+    vodStartUtc,
+    detectedSteamId3,
+    detectedName,
+    detectionMethod,
+    ocrMatchIds: ocrMatchIds.map(m => m.matchId),
+    matches,
+  });
 
-  for (let i = 0; i < totalMatches; i++) {
+  let completed = 0;
+  const analyzeMatch = async (mId, i, signal) => {
     throwIfAborted(signal);
-    const mId = matchIds[i];
-    const basePct = 40 + Math.round((i / totalMatches) * 55);
+    const basePct = 40 + Math.round((completed / totalMatches) * 55);
     emit({
       stage: 'match',
       percent: basePct,
@@ -1215,22 +1382,14 @@ export async function analyzeVod({
       metadata = preloadedMetadata;
     } else {
       try {
-        if (nextMetadata?.id === mId) {
-          const pending = nextMetadata;
-          nextMetadata = null;
-          const result = await pending.promise;
-          if (result.error) throw result.error;
-          metadata = result.metadata;
-        } else {
-          metadata = await loadMetadata(mId);
-        }
+        metadata = await fetchMatchMetadata(mId, { allowSteam: Boolean(allowSteam), signal });
       } catch (err) {
         if (err?.code === 'NOT_IN_S3' && !cleanMatchId) {
           // Only warn for confirmed match-history IDs; silently drop OCR glare guesses not in S3
           if (!ocrOnlyIds.has(mId)) {
-            warnings.push(`Матч #${mId} пропущен: ещё не проиндексирован в кэше S3.`);
+            matchWarnings[i] = `Матч #${mId} пропущен: ещё не проиндексирован в кэше S3.`;
           }
-          continue;
+          return null;
         }
         throw err;
       }
@@ -1238,24 +1397,12 @@ export async function analyzeVod({
 
     const info = getMatchInfo(metadata);
     const { player, kills } = extractKillsForPlayer(metadata, detectedSteamId3, heroMap);
-    if (!player) {
-      continue;
-    }
-
-    // Only overlap the next S3 read with this match's visual work. Paid
-    // Steam requests must wait until the corresponding match is reached.
-    const nextId = matchIds[i + 1];
-    if (!allowSteam && nextId && !(nextId === activeMatchId && preloadedMetadata)) {
-      nextMetadata = {
-        id: nextId,
-        promise: loadMetadata(nextId).then(metadata => ({ metadata }), error => ({ error })),
-      };
-    }
+    if (!player) return null;
 
     const startTimeUtcS = Number(info.start_time || 0);
     const timing = await cachedVisual(
       'timing:' + mId + ':' + detectedSteamId3,
-      [startTimeUtcS, kills, player.death_details],
+      [startTimeUtcS, kills, player.death_details, info.match_pauses],
       result => result?.calibration?.calibrated && Number.isFinite(result.calibration.offsetS) &&
         Array.isArray(result.offsetTable) && result.offsetTable.length > 0 &&
         result.offsetTable.every(row => Number.isFinite(row?.offsetS) && Number.isFinite(row?.fromGameTimeS)) &&
@@ -1263,21 +1410,30 @@ export async function analyzeVod({
           Number.isFinite(k?.gameTimeS) && Number.isFinite(k?.resolvedOffsetS)),
       async () => {
         const options = { vodDurationS: video.durationS, isRemote: isTwitch, vodId: twitchVodId, signal };
+        // The game clock freezes during a pause, while VOD time keeps moving.
+        // Fit the base offset in elapsed time, preserving original game times for the UI.
+        const pauses = matchPauseTable(info.match_pauses);
+        const anchors = pauses ? kills.map(k => ({
+          ...k, gameTimeS: k.gameTimeS + resolveOffsetFromTable(pauses, 0, k.gameTimeS),
+        })) : kills;
         const calibration = await calibrateMatchOffset(
-          ffmpegInputPath, kills, startTimeUtcS, vodStartUtcS,
-          { ...options, preMatchEstimateS: DEFAULT_PRE_MATCH_ESTIMATE_S,
+          ffmpegInputPath, anchors, startTimeUtcS, vodStartUtcS,
+          { ...options, badgeCache, preMatchEstimateS: DEFAULT_PRE_MATCH_ESTIMATE_S,
             searchRadiusS: isTwitch ? 5 : 22, maxKills: isTwitch ? 3 : 5 }
         );
-        const offsetTable = await calibratePauseOffsetTable(ffmpegInputPath, player, calibration.offsetS, options);
-        const killsWithOffsets = await resolveKillsWithPauseTable(
-          ffmpegInputPath, kills, offsetTable, calibration.offsetS, options
-        );
+        const offsetTable = pauses
+          ? pauses.map(p => ({ ...p, offsetS: p.offsetS + calibration.offsetS }))
+          : await calibratePauseOffsetTable(ffmpegInputPath, player, calibration.offsetS, options);
+        const killsWithOffsets = pauses
+          ? kills.map(k => ({ ...k, resolvedOffsetS: resolveOffsetFromTable(offsetTable, calibration.offsetS, k.gameTimeS) }))
+              .filter(k => k.gameTimeS + k.resolvedOffsetS >= 0 && k.gameTimeS + k.resolvedOffsetS < video.durationS)
+          : await resolveKillsWithPauseTable(ffmpegInputPath, kills, offsetTable, calibration.offsetS, options);
         return { calibration, offsetTable, killsWithOffsets };
       }
     );
     const { calibration, offsetTable, killsWithOffsets } = timing;
-    if (!calibration.calibrated) {
-      warnings.push(`Матч #${mId}: визуальная синхронизация не подтверждена. Начальное смещение ${calibration.offsetS} с, проверьте таймкоды.`);
+    if (!calibration.onsetCalibrated) {
+      matchWarnings[i] = `Матч #${mId} — предварительные тайминги. При открытии клипа маркеры уточняются по видео автоматически.`;
     }
     const clips = mergeKillsIntoClips(killsWithOffsets, {
       matchId: mId,
@@ -1290,15 +1446,17 @@ export async function analyzeVod({
       vodDurationS: video.durationS,
     });
 
-    matchesOut.push({
+    return {
       matchId: Number(mId),
       heroId: player.hero_id ?? null,
       heroName: getHeroName(player.hero_id, heroMap),
       offsetS: calibration.offsetS,
       offsetTable,
-      offsetCalibrated: calibration.calibrated || offsetTable.length > 1,
+      offsetCalibrated: calibration.calibrated,
       onsetCalibrated: Boolean(calibration.onsetCalibrated),
-      offsetMethod: offsetTable.length > 1 ? 'pause_aware_death_banner' : calibration.method,
+      offsetMethod: offsetTable.length > 1
+        ? (Array.isArray(info.match_pauses) ? 'match_pauses' : 'pause_aware_death_banner')
+        : calibration.method,
       offsetConfidence: calibration.confidence,
       matchedKills: calibration.matchedKills,
       startTimeUtc: startTimeUtcS ? new Date(startTimeUtcS * 1000).toISOString() : null,
@@ -1308,10 +1466,26 @@ export async function analyzeVod({
       assists: Number(player.assists ?? 0),
       roster: buildMatchRoster(metadata, detectedSteamId3, heroMap),
       clips,
+    };
+  };
+
+  const matchesOut = await runAnalysisMatches(matchIds, { signal, allowSteam }, async (id, index, workerSignal) => {
+    const match = await analyzeMatch(id, index, workerSignal);
+    throwIfAborted(workerSignal);
+    completed++;
+    if (match) onMatch?.({ index, total: totalMatches, result: makeResult([match]) });
+    emit({
+      stage: 'match',
+      percent: 40 + Math.round(completed / totalMatches * 55),
+      current: completed,
+      total: totalMatches,
+      message: `Обработано матчей: ${completed}/${totalMatches}`,
     });
-  }
+    return match;
+  });
 
   if (matchesOut.length === 0) {
+    warnings.push(...matchWarnings.filter(Boolean));
     if (warnings.length > 0 && !cleanMatchId) {
       const err = new Error(warnings.join(' '));
       err.code = 'NOT_IN_S3';
@@ -1326,25 +1500,24 @@ export async function analyzeVod({
     message: `Готово! Найдено матчей: ${matchesOut.length}, клипов: ${matchesOut.reduce((s, m) => s + m.clips.length, 0)}`,
   });
 
-  return {
-    sourceType,
-    twitchMeta,
-    usedCache,
-    warning: warnings.length ? warnings.join(' ') : null,
-    videoPath: displayVideoPath,
-    durationS: video.durationS,
-    width: video.width,
-    height: video.height,
-    fps: video.fps,
-    format: video.format,
-    startOffsetS: video.startTimeS,
-    vodStartUtc,
-    detectedSteamId3,
-    detectedName,
-    detectionMethod,
-    ocrMatchIds: ocrMatchIds.map((m) => m.matchId),
-    matches: matchesOut,
-  };
+  return makeResult(matchesOut);
+}
+
+// The API can emit both an opening record (duration 0) and the completed pause.
+export function matchPauseTable(records) {
+  if (!Array.isArray(records)) return null;
+  const completed = new Map();
+  for (const row of records) {
+    const time = row?.game_time_s, duration = row?.pause_duration_s;
+    if (!Number.isFinite(time) || time < 0 || !Number.isFinite(duration) || duration <= 0) continue;
+    completed.set(time, Math.max(completed.get(time) || 0, duration));
+  }
+  if (records.length && !completed.size) return null;
+  const table = [{ fromGameTimeS: 0, offsetS: 0, pauseDeltaS: 0 }];
+  for (const [fromGameTimeS, pauseDeltaS] of [...completed].sort((a, b) => a[0] - b[0])) {
+    table.push({ fromGameTimeS, pauseDeltaS, offsetS: table.at(-1).offsetS + pauseDeltaS });
+  }
+  return table;
 }
 
 export async function calibratePauseOffsetTable(

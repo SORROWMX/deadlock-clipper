@@ -54,7 +54,7 @@ import {
   setSegmentDiskCacheMaxBytes,
 } from './twitch-vod.js';
 import { getSettings, saveSettings, getPublicSettings } from './settings.js';
-import { detectCapCutInfoAsync, pickUniqueDraftDir, createCapCutDraft, launchCapCut, refineMarkersToKillFrames, applyMedianShiftToMarkers } from './capcut-export.js';
+import { detectCapCutInfoAsync, pickUniqueDraftDir, createCapCutDraft, launchCapCut, refineMarkersToKillFrames } from './capcut-export.js';
 import { createPreviewQueue } from './preview-queue.js';
 import { fileURLToPath } from 'node:url';
 
@@ -839,6 +839,7 @@ async function handleApi(req, res, url) {
           allowSteam: Boolean(body.allowSteam),
           signal: job.signal,
           onProgress: (payload) => emitJobEvent(job, 'progress', payload),
+          onMatch: (payload) => emitJobEvent(job, 'match_done', payload),
         });
         if (job.signal.aborted || job.status !== 'running') return;
         emitJobEvent(job, 'done', { result });
@@ -1478,16 +1479,6 @@ async function runBatchExport({
       return;
     }
 
-    if (body.skipIfCalibrated === true) {
-      sendJson(res, 200, {
-        ok: true,
-        ready: true,
-        cached: true,
-        markers: sanitized.map((m) => ({ relS: Math.round(m._relS * 100) / 100, snapped: true, deltaS: 0 })),
-      });
-      return;
-    }
-
     let keyInfo;
     if (isTwitchVodUrl(rawTarget)) {
       const mId = extractTwitchVodId(rawTarget);
@@ -1520,6 +1511,10 @@ async function runBatchExport({
       });
     }
 
+    if (res.destroyed) return;
+    const reader = new AbortController();
+    const disconnect = () => reader.abort();
+    res.once('close', disconnect);
     const release = pinCacheFile(keyInfo.outPath);
     try {
       if (!await isPreviewCached(null, keyInfo)) {
@@ -1538,16 +1533,13 @@ async function runBatchExport({
         sendJson(res, 200, { ok: true, ready: true, cached: true, markers: cachedMarkers });
         return;
       }
-      let refined = await refineMarkersToKillFrames(
+      const refined = await refineMarkersToKillFrames(
         keyInfo.outPath,
         sanitized.map((m) => ({ ...m, time_range: { start: Math.round(m._relS * 1_000_000), duration: 0 } })),
         'original_16_9',
-        keyInfo.durationS
+        keyInfo.durationS,
+        reader.signal
       );
-      const deltas = refined.filter((m) => m._snapped && Number.isFinite(m._deltaS)).map((m) => m._deltaS);
-      if (deltas.length > 0) {
-        refined = applyMedianShiftToMarkers(refined, deltas, keyInfo.durationS);
-      }
       const out = refined.map((m, i) => ({
         relS: Math.round(m._relS * 100) / 100,
         snapped: Boolean(m._snapped),
@@ -1556,8 +1548,9 @@ async function runBatchExport({
       setCachedPreviewMarkers(markerCacheKey, out);
       sendJson(res, 200, { ok: true, ready: true, cached: false, markers: out });
     } catch (err) {
-      sendJson(res, 500, { error: err?.message || 'Ошибка привязки маркеров' });
+      if (!res.destroyed) sendJson(res, 500, { error: err?.message || 'Ошибка привязки маркеров' });
     } finally {
+      res.off('close', disconnect);
       release();
     }
     return;

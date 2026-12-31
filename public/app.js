@@ -546,8 +546,7 @@ function loadSessionState() {
       : [];
     state.clips = s.clips.map((c) => ({
       ...c,
-      onsetCalibrated: hasCalibration(c),
-      thumbUrl: c.thumbUrl || buildThumbUrl(state.videoPath, Number.isFinite(c.vodEventS) ? c.vodEventS : c.vodStartS),
+      thumbUrl: c.thumbUrl || buildThumbUrl(state.videoPath, Number.isFinite(c.vodEventS) ? c.vodEventS : c.vodStartS, isImportedClip(c)),
       exportError: typeof c.exportError === 'string' ? c.exportError : null,
     }));
     rebuildClipIndex();
@@ -615,11 +614,6 @@ function isClipMode() {
 
 function isImportedClip(clip) {
   return clip?.matchId === 'clip' || clip?.multiLabel === 'CLIP';
-}
-
-function hasCalibration(clip) {
-  return clip.onsetCalibrated === true
-    || state.matches.some((m) => String(m.matchId) === String(clip.matchId) && m.onsetCalibrated === true);
 }
 
 function syncSourceModeUI() {
@@ -1439,7 +1433,20 @@ function bindJobLifecycle(jobId, kind, { renderKeys, onReset, onProgress, onDone
 }
 
 function attachAnalyzeJob(jobId) {
+  const keepPartial = () => {
+    if (state.analyzeResult?.partialJobId !== jobId) return;
+    saveSessionState({ immediate: true });
+    showToast(`Сохранены готовые клипы (${state.clips.length}). Анализ не завершён.`, 'warn');
+  };
   bindJobLifecycle(jobId, 'analyze', {
+    extraEvents: {
+      match_done: ({ result, index }) => {
+        if (state.activeJobId !== jobId || !Number.isInteger(index) || !result?.matches?.[0]) return;
+        applyAnalysis(result, jobId, index);
+      },
+    },
+    onCancelled: keepPartial,
+    onDisconnect: keepPartial,
     onProgress: (data) => {
       showProgress({
         stage: data.stage || 'analyze',
@@ -1450,9 +1457,10 @@ function attachAnalyzeJob(jobId) {
       });
     },
     onDone: (data) => {
-      handleAnalyzeComplete(data.result || data);
+      applyAnalysis(data.result || data, jobId);
     },
     onServerError: (data) => {
+      keepPartial();
       const msg = data?.message || 'Ошибка анализа';
       showProgress({ stage: 'error', percent: 100, message: msg, status: 'error' });
       if (isNotInS3Error(msg, data?.code)) {
@@ -1642,7 +1650,7 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
         body: JSON.stringify({ url: videoPath }),
       });
       if (resp?.result) {
-        handleAnalyzeComplete(resp.result);
+        applyAnalysis(resp.result);
         showProgress({
           stage: 'done',
           percent: 100,
@@ -1716,10 +1724,13 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
   }
 }
 
-function buildThumbUrl(videoPath, vodEventS) {
-  return `/api/thumb?videoPath=${encodeURIComponent(videoPath)}&t=${encodeURIComponent(
-    Number(vodEventS || 0).toFixed(1),
-  )}&w=480`;
+function buildThumbUrl(videoPath, vodEventS, imported = false) {
+  // Match the server's cache key when restoring a session without thumbnail URLs.
+  const maxTime = state.videoDurationS > 0 ? Math.max(0, state.videoDurationS - 1) : Infinity;
+  const time = imported
+    ? Math.max(0.5, state.videoDurationS * 0.4).toFixed(2)
+    : Math.round(Math.min(maxTime, Math.max(0, Number(vodEventS || 0) + 0.4)) * 10) / 10;
+  return `/api/thumb?videoPath=${encodeURIComponent(videoPath)}&t=${time}&w=480`;
 }
 
 function rebuildClipIndex() {
@@ -1757,24 +1768,34 @@ function normalizeClip(c, m, isFullClip = false) {
     ...c,
     matchId: c.matchId ?? m.matchId,
     heroName: m.heroName || `Hero #${m.heroId ?? '?'}`,
-    onsetCalibrated: Boolean(c.onsetCalibrated || m.onsetCalibrated),
     vodEventS,
     spanS,
     vodStartS: round1(vodStartS),
     vodEndS: round1(Math.max(vodStartS + 1, vodEndS)),
     selected: c.selected !== false,
-    thumbUrl: c.thumbUrl || buildThumbUrl(state.videoPath, vodEventS),
+    thumbUrl: c.thumbUrl || buildThumbUrl(state.videoPath, vodEventS, isFullClip),
     exported: null,
     exportError: null,
   };
 }
 
-function handleAnalyzeComplete(result) {
-  state.analyzeResult = result;
-  resetPreviewSession();
-  state.lastMergeGapS = state.mergeGapS;
+function applyAnalysis(result, jobId = null, matchIndex = null) {
+  const partial = matchIndex !== null;
+  const continuing = jobId && state.analyzeResult?.partialJobId === jobId;
+  const matches = Array.isArray(result.matches) ? result.matches : [];
+  // SSE replays completed matches on reconnect. Keep local trims and choices.
+  if (partial && continuing && state.matches.some(m => m.matchId === matches[0].matchId)) return;
+  if (!continuing) {
+    resetPreviewSession();
+    state.lastMergeGapS = state.mergeGapS;
+    state.activeMatchId = 'all';
+    resetFiltersState();
+    state.lastSelectedAnchorId = null;
+    state.lastSelectionSnapshot = null;
+  }
+  state.analyzeResult = { ...result, matches: [], partialJobId: partial ? jobId : null };
   state.videoDurationS = Number(result.durationS) || 0;
-  if (result.videoPath) {
+  if (!continuing && result.videoPath) {
     state.videoPath = result.videoPath;
     if (result.sourceType === 'twitch_clip') {
       const clipUrl = result.twitchMeta?.canonicalUrl || els.videoPathInput.value.trim();
@@ -1790,29 +1811,25 @@ function handleAnalyzeComplete(result) {
   updateTwitchBadge();
   syncSourceModeUI();
 
-  const matches = Array.isArray(result.matches) ? result.matches : [];
-  state.activeMatchId = 'all';
-  resetFiltersState();
-  state.lastSelectedAnchorId = null;
-  state.lastSelectionSnapshot = null;
-
-  const flatClips = [];
-  const slimMatches = [];
+  const flatClips = partial && continuing ? state.clips : [];
+  const slimMatches = partial && continuing ? state.matches : [];
   for (const m of matches) {
     const mClips = Array.isArray(m.clips) ? m.clips : [];
     for (const c of mClips) {
       const isFullClip = isClipMode() || isImportedClip(c);
-      flatClips.push(normalizeClip(c, m, isFullClip));
+      flatClips.push((continuing && getClipById(c.id)) || normalizeClip(c, m, isFullClip));
     }
     // Drop nested clips copy from RAM once flattened into state.clips
-    slimMatches.push({ ...m, clips: [] });
+    slimMatches.push({ ...m, clips: [], ...(partial ? { matchIndex } : {}) });
   }
 
+  if (partial) slimMatches.sort((a, b) => a.matchIndex - b.matchIndex);
   state.matches = slimMatches;
+  state.analyzeResult.matches = slimMatches;
   state.clips = flatClips;
   rebuildClipIndex();
 
-  if (result.warning) {
+  if (!partial && result.warning) {
     showApiBanner({
       kind: 'warn',
       title: result.usedCache ? 'Использованы данные из кэша:' : 'Предупреждение:',
@@ -1825,9 +1842,13 @@ function handleAnalyzeComplete(result) {
 
   renderVodMeta(result);
   renderMatchTabs();
-  renderClipsGrid();
-  updateExportBar();
+  const visible = getVisibleClips();
+  renderClipsGrid(visible, continuing);
+  updateExportBar(visible);
+  const playing = getClipById(state.preview.clipId);
+  if (playing && !els.previewModal.hidden) syncPreviewHeaderState(playing);
   saveSessionState();
+  if (partial) return;
 
   const totalClips = flatClips.length;
   if (totalClips > 0) {
@@ -2165,9 +2186,43 @@ function renderFilteredClips() {
   updateExportBar(visible);
 }
 
-function renderClipsGrid(precomputedVisible = null) {
+// Native lazy loading may request several screens of expensive Twitch frames.
+// Observe after layout so content-visibility can skip distant cards.
+const pendingThumbs = new Set();
+const thumbObserver = new IntersectionObserver(entries => {
+  for (const { target: img, isIntersecting } of entries) {
+    if (!img.isConnected) continue;
+    if (isIntersecting) {
+      pendingThumbs.add(img);
+      if (!img.hasAttribute('src')) img.src = img.dataset.thumbSrc;
+    } else {
+      pendingThumbs.delete(img);
+      if (!img.complete) img.removeAttribute('src');
+    }
+  }
+}, { rootMargin: '0px 0px -' + $('exportBar').offsetHeight + 'px 0px' });
+
+function observeGridThumbs() {
+  thumbObserver.disconnect();
+  for (const img of pendingThumbs) {
+    if (!img.isConnected && !img.complete) img.removeAttribute('src');
+  }
+  pendingThumbs.clear();
+  for (const img of els.clipsGrid.querySelectorAll('.clip-thumb-img')) {
+    if (!img.complete || !img.hasAttribute('src')) thumbObserver.observe(img);
+  }
+}
+
+function loadingGridThumbs() {
+  return [...pendingThumbs].filter(img => img.isConnected && !img.complete);
+}
+
+function renderClipsGrid(precomputedVisible = null, reuseCards = false) {
   const visible = Array.isArray(precomputedVisible) ? precomputedVisible : getVisibleClips();
-  if (!visible.length) els.clipsGrid.replaceChildren();
+  if (!visible.length) {
+    els.clipsGrid.replaceChildren();
+    observeGridThumbs();
+  }
 
   if (state.clips.length === 0) {
     els.clipsGrid.hidden = true;
@@ -2200,14 +2255,30 @@ function renderClipsGrid(precomputedVisible = null) {
   els.clipsGrid.hidden = false;
 
   const showMatchInfo = state.activeMatchId === 'all';
-  els.clipsGrid.innerHTML = visible.map((c, idx) => buildClipCardHtml(c, showMatchInfo, idx)).join('');
+  if (reuseCards) {
+    // Insert new cards in sort order without disturbing focused controls or reloading thumbnails.
+    const grid = els.clipsGrid;
+    const cards = new Map(Array.from(grid.children, el => [el.dataset.clipId, el]));
+    const template = document.createElement('template');
+    visible.forEach((clip, index) => {
+      let card = cards.get(clip.id);
+      if (!card) {
+        template.innerHTML = buildClipCardHtml(clip, showMatchInfo, index);
+        card = template.content.firstElementChild;
+      } else {
+        cards.delete(clip.id);
+        card.dataset.index = index;
+      }
+      if (grid.children[index] !== card) grid.insertBefore(card, grid.children[index] || null);
+    });
+    for (const card of cards.values()) card.remove();
+  } else {
+    els.clipsGrid.innerHTML = visible.map((c, idx) => buildClipCardHtml(c, showMatchInfo, idx)).join('');
+  }
+  observeGridThumbs();
 }
 
 function buildClipCardHtml(c, showMatchInfo, index = 99) {
-  const isEager = index < 6;
-  const loadingAttrs = isEager
-    ? 'loading="eager" decoding="async" fetchpriority="high"'
-    : 'loading="lazy" decoding="async"';
   const dur = Math.max(0.1, c.vodEndS - c.vodStartS);
   const multiClass = getMultiClass(c.killCount, c.multiLabel);
   const multiText = getMultiBadgeText(c);
@@ -2256,9 +2327,9 @@ function buildClipCardHtml(c, showMatchInfo, index = 99) {
       <div class="clip-thumb-wrap" data-action="preview" data-clip-id="${escapeHtml(c.id)}">
         <img
           class="clip-thumb-img"
-          src="${escapeHtml(c.thumbUrl)}"
+          data-thumb-src="${escapeHtml(c.thumbUrl)}"
           alt="Килл ${clockStr}"
-          ${loadingAttrs}
+          decoding="async"
         />
         <div class="clip-thumb-fallback" hidden>${clockStr || 'Превью'}</div>
         <div class="clip-scrim-bottom"></div>
@@ -2347,6 +2418,16 @@ function refreshClipCard(clipId, card = null) {
   if (!existing) return;
   const temp = document.createElement('div');
   temp.innerHTML = buildClipCardHtml(clip, state.activeMatchId === 'all', Number(existing.dataset.index ?? 99)).trim();
+  const oldImg = existing.querySelector('.clip-thumb-img');
+  const newImg = temp.querySelector('.clip-thumb-img');
+  if (oldImg.dataset.thumbSrc === newImg.dataset.thumbSrc && !oldImg.style.display) {
+    newImg.replaceWith(oldImg);
+  } else {
+    thumbObserver.unobserve(oldImg);
+    pendingThumbs.delete(oldImg);
+    if (!oldImg.complete) oldImg.removeAttribute('src');
+    thumbObserver.observe(newImg);
+  }
   existing.replaceWith(temp.firstElementChild);
 }
 
@@ -2591,7 +2672,6 @@ function startCapCutExport() {
         tags: Array.isArray(c.tags) ? c.tags : undefined,
         victims: Array.isArray(c.victims) ? c.victims : undefined,
         vodLastEventS: c.vodLastEventS,
-        onsetCalibrated: hasCalibration(c),
         exportedPath: hasCurrentRender(c) ? c.exported.outputPath : null,
       })),
     }),
@@ -2630,9 +2710,13 @@ function updateButtonsState(selectedCount = getVisibleClips({ sorted: false }).f
       : 'Найти киллы';
   els.browseBtn.disabled = busy;
 
-  els.selectTop5Btn.disabled = !hasClips || busy;
-  els.selectAllBtn.disabled = !hasClips || busy;
-  els.deselectAllBtn.disabled = !hasClips || busy;
+  const reviewing = state.isAnalyzing && state.activeJobId && state.analyzeResult?.partialJobId === state.activeJobId;
+  const selectionDisabled = !hasClips || (busy && !reviewing);
+  els.selectTop5Btn.disabled = selectionDisabled;
+  els.selectAllBtn.disabled = selectionDisabled;
+  els.deselectAllBtn.disabled = selectionDisabled;
+  const switchPlayer = $('switchPlayerBtn');
+  if (switchPlayer) switchPlayer.disabled = busy;
   els.recalcTimingsBtn.disabled = !hasClips || busy;
   els.retryErrorsBtn.disabled = busy;
   els.resetSessionBtn.hidden = !hasClips;
@@ -3078,9 +3162,11 @@ async function prefetchPreviewClip(clip) {
 async function schedulePreviewWarmup(count = 2) {
   if (state.isAnalyzing || state.isExporting || !state.videoPath) return;
   const token = ++state.preview.warmupToken;
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  await Promise.allSettled(loadingGridThumbs().map(img => img.decode()));
   const targets = getVisibleClips().slice(0, count);
   for (const clip of targets) {
-    if (token !== state.preview.warmupToken || state.isAnalyzing || state.isExporting) return;
+    if (token !== state.preview.warmupToken || state.isAnalyzing || state.isExporting || loadingGridThumbs().length) return;
     await prefetchPreviewClip(clip);
   }
 }
@@ -3153,7 +3239,7 @@ function getClipMarkersKey(clip) {
 
 function clipNeedsMarkerRefine(clip) {
   return clip && !isImportedClip(clip) && state.preview.mode === 'source' && state.videoPath
-    && !hasCalibration(clip) && !state.preview.snappedMarkersCache.has(getClipMarkersKey(clip));
+    && !state.preview.snappedMarkersCache.has(getClipMarkersKey(clip));
 }
 
 function renderScrubberMarkers(clip, overridePoints = null) {
@@ -3173,7 +3259,7 @@ function renderScrubberMarkers(clip, overridePoints = null) {
         ? state.preview.snappedMarkersCache.get(cacheKey)
         : buildClipMarkerPoints(clip);
 
-  // Hide uncalibrated markers until visual snapping completes so they never visibly jump
+  // Match timing predicts the clip boundaries. Confirm individual markers on the preview.
   const waitRefine = !Array.isArray(overridePoints) && !hasCached && clipNeedsMarkerRefine(clip);
   els.previewScrubberMarkers.classList.toggle('is-refining', waitRefine);
 
@@ -3181,11 +3267,13 @@ function renderScrubberMarkers(clip, overridePoints = null) {
     .filter((p) => Number.isFinite(p.relS) && p.relS >= 0 && p.relS <= dur + 0.5)
     .map((p) => {
       const pct = Math.max(1, Math.min(99, (p.relS / dur) * 100));
-      const seekT = Math.max(0, p.relS - 0.5);
+      const seekT = Math.max(0, p.relS);
+      const status = p.snapped ? 'По кадру' : 'Примерное время';
       const deltaTxt = p.snapped && typeof p.deltaS === 'number' && Math.abs(p.deltaS) >= 0.05
         ? ` (${p.deltaS >= 0 ? '+' : ''}${p.deltaS.toFixed(1)}с)`
         : '';
-      return `<button type="button" class="scrubber-marker${p.multi ? ' is-multi' : ''}${p.snapped ? ' is-snapped' : ''}" data-seek-s="${seekT.toFixed(2)}" style="left:${pct.toFixed(2)}%" title="${escapeHtml((p.label || '') + deltaTxt)}" aria-label="Перейти к убийству ${escapeHtml(p.label || '')}"></button>`;
+      const title = escapeHtml(`${status} · ${p.label || ''}${deltaTxt}`);
+      return `<button type="button" class="scrubber-marker${p.multi ? ' is-multi' : ''}${p.snapped ? ' is-snapped' : ''}" data-seek-s="${seekT.toFixed(2)}" style="left:${pct.toFixed(2)}%" title="${title}" aria-label="${title}"></button>`;
     })
     .join('');
 }
@@ -4066,7 +4154,7 @@ function bindEvents() {
       clearTimeout(state.preview.hoverTimer);
       state.preview.hoverTimer = setTimeout(() => {
         const clip = getClipById(clipId);
-        if (clip && !state.isAnalyzing && !state.isExporting) {
+        if (clip && !state.isAnalyzing && !state.isExporting && !loadingGridThumbs().length) {
           prefetchPreviewClip(clip);
         }
       }, 150);
@@ -4094,7 +4182,7 @@ function bindEvents() {
     clearTimeout(state.preview.focusTimer);
     state.preview.focusTimer = setTimeout(() => {
       const clip = getClipById(clipId);
-      if (clip && !state.isAnalyzing && !state.isExporting) {
+      if (clip && !state.isAnalyzing && !state.isExporting && !loadingGridThumbs().length) {
         prefetchPreviewClip(clip);
       }
     }, 150);
@@ -4103,6 +4191,7 @@ function bindEvents() {
   els.clipsGrid.addEventListener('error', (e) => {
     const img = e.target;
     if (!img || !img.classList?.contains('clip-thumb-img')) return;
+    if (!img.hasAttribute('src')) return;
     if (!img.dataset.retried) {
       img.dataset.retried = '1';
       const rawSrc = img.getAttribute('src') || '';

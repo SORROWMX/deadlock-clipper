@@ -1,4 +1,5 @@
-import { FFMPEG_PATH, createAbortError, runRawStdout } from './ffprobe.js';
+import { FFMPEG_PATH, createAbortError } from './ffprobe.js';
+import { runAnalysisFfmpeg } from './analysis-pool.js';
 import { fetchSegmentForWindow, getCachedSegmentTimes } from './twitch-vod.js';
 import { markSampleFailed } from './visual-cache.js';
 
@@ -265,7 +266,7 @@ async function grabCornerGray(videoPath, timeS, { width = 1280, height = 720, is
     }
     args.push('-ss', seekS.toFixed(2), '-i', inputPath, '-vf', vf, '-frames:v', '1', '-f', 'rawvideo', 'pipe:1');
 
-    const buf = await runRawStdout(FFMPEG_PATH, args, {
+    const buf = await runAnalysisFfmpeg(FFMPEG_PATH, args, {
       timeoutMs: isRemote ? 15_000 : 8_000,
       maxBuffer: 256 * 1024,
       signal,
@@ -464,7 +465,7 @@ async function readFramesFromSegment(videoPath, timeS, { width = 1280, height = 
       '-frames:v', '5',
       '-f', 'rawvideo', 'pipe:1',
     ];
-    const buf = await runRawStdout(FFMPEG_PATH, args, {
+    const buf = await runAnalysisFfmpeg(FFMPEG_PATH, args, {
       timeoutMs: 10_000,
       maxBuffer: frameBytes * 10,
       signal,

@@ -1,4 +1,4 @@
-import { MARKER_PROFILE, scoreRgbFrame } from './hud-score.js';
+import { clipHudOnsets } from './hud-score.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -389,8 +389,8 @@ function buildKillMarkersForClip(clip, durS) {
   return items;
 }
 
-const SNAP_W = 120;
-const SNAP_H = 68;
+const SNAP_W = 64;
+const SNAP_H = 32;
 const SNAP_FPS = 10;
 
 export async function refineMarkersToKillFrames(filePath, markers, preset, durationS, signal = null, sourceAspect = 16 / 9) {
@@ -400,8 +400,8 @@ export async function refineMarkersToKillFrames(filePath, markers, preset, durat
   }
   const minNom = Math.min(...markers.map((m) => m._relS));
   const maxNom = Math.max(...markers.map((m) => m._relS));
-  const winStart = Math.max(0, minNom - 1.2);
-  const winEnd = Math.min(durationS, maxNom + 3.4);
+  const winStart = Math.max(0, minNom - 3.5);
+  const winEnd = Math.min(durationS, maxNom + 3.5);
   const winDur = Math.max(0.6, winEnd - winStart);
 
   // Match the foreground geometry in exporter.js (scale=1080:-2).
@@ -411,7 +411,7 @@ export async function refineMarkersToKillFrames(filePath, markers, preset, durat
     : preset === 'blur_bg_killfeed'
       ? `crop=iw:${Math.min(1240, fgHeight)}:0:680,`
       : '';
-  const vf = `fps=${SNAP_FPS},${outerCrop}crop=iw*0.72:ih*0.58:iw*0.14:ih*0.14,scale=${SNAP_W}:${SNAP_H}:flags=fast_bilinear`;
+  const vf = `fps=${SNAP_FPS},${outerCrop}crop='min(iw,ih*16/9*0.24)':ih*0.19:(iw-ow)/2:ih*0.20,scale=${SNAP_W}:${SNAP_H}:flags=area`;
   let buf;
   try {
     buf = await runRawStdout(FFMPEG_PATH, [
@@ -427,76 +427,26 @@ export async function refineMarkersToKillFrames(filePath, markers, preset, durat
   const frameBytes = totalPx * 3;
   const count = buf.length / frameBytes;
   if (!Number.isInteger(count) || count < 4) return markers;
-  const frames = [];
-  for (let f = 0; f < count; f++) {
-    const { score, pure } = scoreRgbFrame(buf, f * frameBytes, totalPx, MARKER_PROFILE);
-    frames.push({ t: winStart + f / SNAP_FPS, score, pure });
-  }
-  const sorted = frames.map((x) => x.score).sort((a, b) => a - b);
-  const med = sorted[Math.floor(sorted.length / 2)] || 0;
-  const maxAllowedS = Math.max(0.1, durationS - 0.05);
-
-  return markers.map((m) => {
-    let bestIdx = -1;
-    for (let i = 0; i < frames.length; i++) {
-      const fr = frames[i];
-      if (fr.t < m._relS - 1.0 || fr.t > m._relS + 3.2) continue;
-      if (bestIdx < 0 || fr.score > frames[bestIdx].score) bestIdx = i;
-    }
-    if (bestIdx < 0) return { ...m, _snapped: false };
-    const best = frames[bestIdx];
-    if (best.score - med < 0.003 || best.pure < 10) return { ...m, _snapped: false };
-
-    // Walk backwards from peak to the FIRST frame the red kill circle appears (allow 1 flicker frame)
-    const onsetScore = med + Math.max(0.002, (best.score - med) * 0.22);
-    const onsetPure = Math.max(4, Math.floor(best.pure * 0.22));
-    const minWalkT = Math.max(m._relS - 1.0, best.t - 1.4);
-    let onsetIdx = bestIdx;
-    let misses = 0;
-    for (let i = bestIdx - 1; i >= 0; i--) {
-      const fr = frames[i];
-      if (fr.t < minWalkT) break;
-      if (fr.score >= onsetScore && fr.pure >= onsetPure) {
-        onsetIdx = i;
-        misses = 0;
-      } else if (++misses > 1) {
-        break;
-      }
-    }
-
-    const snappedS = Math.max(0, Math.min(maxAllowedS, Math.round(frames[onsetIdx].t * 100) / 100));
-    const snappedUs = Math.round(snappedS * 1_000_000);
-    return {
-      ...m,
-      time_range: { ...m.time_range, start: snappedUs },
-      _relS: snappedS,
-      _us: snappedUs,
-      _deltaS: snappedS - m._relS,
-      _snapped: true,
-    };
-  });
+  return alignClipMarkers(markers, clipHudOnsets(buf, SNAP_FPS, winStart), durationS);
 }
 
-export function applyMedianShiftToMarkers(markers, deltas, durationS) {
-  if (!Array.isArray(markers) || markers.length === 0 || !Array.isArray(deltas) || deltas.length === 0) {
-    return markers;
+// Only move a marker to an onset belonging to its own time interval. Never
+// assign the same flash to both kills, or transfer an offset across a pause.
+export function alignClipMarkers(markers, times, durationS) {
+  const ordered = [...markers].sort((a, b) => a._relS - b._relS);
+  const matches = new Map();
+  for (const [i, marker] of ordered.entries()) {
+    const t = marker._relS;
+    const left = i ? (ordered[i - 1]._relS + t) / 2 : 0;
+    const right = i + 1 < ordered.length ? (ordered[i + 1]._relS + t) / 2 : durationS;
+    const hits = times.filter(s => s > left && s < right && Math.abs(s - t) <= 3);
+    if (hits.length !== 1) continue;
+    const seconds = Math.round(hits[0] * 100) / 100;
+    const us = Math.round(seconds * 1_000_000);
+    matches.set(marker, { ...marker, _relS: seconds, _us: us, _snapped: true,
+      _deltaS: seconds - t, time_range: { ...marker.time_range, start: us } });
   }
-  const sorted = [...deltas].filter((d) => Number.isFinite(d)).sort((a, b) => a - b);
-  if (sorted.length === 0) return markers;
-  const medDelta = sorted[Math.floor(sorted.length / 2)];
-  const maxAllowedS = Math.max(0.1, (Number(durationS) || 0) - 0.05);
-  return markers.map((m) => {
-    if (m._snapped) return m;
-    const shiftedS = Math.max(0, Math.min(maxAllowedS, Math.round((m._relS + medDelta) * 100) / 100));
-    const shiftedUs = Math.round(shiftedS * 1_000_000);
-    return {
-      ...m,
-      time_range: m.time_range ? { ...m.time_range, start: shiftedUs } : { start: shiftedUs, duration: 0 },
-      _relS: shiftedS,
-      _us: shiftedUs,
-      _deltaS: Math.round((shiftedS - m._relS) * 100) / 100,
-    };
-  });
+  return markers.map(m => matches.get(m) || { ...m, _snapped: false });
 }
 
 function formatEdlTimecode(seconds, fps = 60) {
@@ -779,11 +729,11 @@ export async function createCapCutDraft({
   throwIfAborted(signal);
   const totalMaterialBytes = probedEntries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
 
-  // Zero-config visual snap: only run for clips that were NOT already onset-calibrated in auto-detect
+  // Match-level alignment does not identify the exact frame of each individual kill.
   if (includeMarkers !== false && probedEntries.length > 0) {
     const ratio = Number(sourceWidth) / Number(sourceHeight);
     const sourceAspect = ratio >= 0.25 && ratio <= 8 ? ratio : 16 / 9;
-    const withMarkers = probedEntries.filter((e) => e.markers.length > 0 && !e.clip?.onsetCalibrated);
+    const withMarkers = probedEntries.filter(e => e.markers.length > 0);
     const SNAP_CONCURRENCY = Math.min(3, withMarkers.length || 1);
     let nextSnapIdx = 0;
     const snapWorker = async () => {
@@ -797,21 +747,10 @@ export async function createCapCutDraft({
     };
     await Promise.all(Array.from({ length: SNAP_CONCURRENCY }, () => snapWorker()));
     throwIfAborted(signal);
-    const shiftsByMatch = new Map();
     for (const entry of withMarkers) {
-      const mId = String(entry.clip?.matchId || '');
-      for (const m of entry.markers) {
-        if (m._snapped && Number.isFinite(m._deltaS)) {
-          if (!shiftsByMatch.has(mId)) shiftsByMatch.set(mId, []);
-          shiftsByMatch.get(mId).push(m._deltaS);
-        }
+      for (const marker of entry.markers) {
+        if (!marker._snapped) marker.title = '≈ ' + marker.title;
       }
-    }
-    for (const entry of withMarkers) {
-      const mId = String(entry.clip?.matchId || '');
-      const deltas = shiftsByMatch.get(mId);
-      if (!deltas || deltas.length === 0) continue;
-      entry.markers = applyMedianShiftToMarkers(entry.markers, deltas, entry.durationS);
     }
   }
 

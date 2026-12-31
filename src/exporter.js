@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { createTaskLimiter } from './analysis-pool.js';
 import { createPreviewQueue } from './preview-queue.js';
 import { FFMPEG_PATH, THUMBS_DIR, PREVIEWS_DIR, probeEncoders, runProcess, createAbortError, throwIfAborted, publishMedia } from './ffprobe.js';
 import { ensureDataDirs } from './deadlock-api.js';
@@ -44,7 +45,9 @@ export const PRESETS = [
   },
 ];
 
-const requestThumbnail = createPreviewQueue({ concurrency: 2, maxWaiting: 96 });
+// Let network transfers progress while the two decoders are busy.
+const requestThumbnail = createPreviewQueue({ concurrency: 6, maxWaiting: 96 });
+const decodeThumbnail = createTaskLimiter(2);
 const MAX_PREVIEW_FILES = 30;
 const PREVIEW_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_THUMB_FILES = 400;
@@ -519,19 +522,22 @@ export async function generateThumbnail({
       const effectiveRemote = segSlice ? false : isRemote;
       const vfChain = `scale=${safeW}:-2:flags=bilinear:out_range=full,format=yuvj420p`;
 
-      const runThumbAttempt = async (preSeekS, postSeekS) => {
+      const runThumbAttempt = (preSeekS, postSeekS) => decodeThumbnail(async () => {
         const args = [
           '-hide_banner',
           '-loglevel', 'error',
           '-y',
+          '-threads', '8',
           ...getFfmpegReconnectArgs(effectiveRemote),
         ];
         if (preSeekS > 0.001) args.push('-ss', preSeekS.toFixed(2));
         args.push('-i', effectiveInput);
-        if (postSeekS > 0.001) args.push('-ss', postSeekS.toFixed(2));
+        // Drop frames before scaling. Output -ss scales every frame from the start of the TS.
+        const trim = postSeekS > 0.001 ? `trim=start=${postSeekS.toFixed(2)},` : '';
         args.push(
+          '-an', '-sn',
           '-frames:v', '1',
-          '-vf', vfChain,
+          '-vf', trim + vfChain,
           '-strict', 'unofficial',
           '-q:v', '4',
           tmpPath
@@ -539,16 +545,16 @@ export async function generateThumbnail({
         await runProcess(FFMPEG_PATH, args, { timeoutMs: effectiveRemote ? 30_000 : 20_000, signal });
         const st = await fsp.stat(tmpPath).catch(() => null);
         return Boolean(st && st.size > 0);
-      };
+      }, signal);
 
-      // Twitch segment slices are short (~10s): output-seek guarantees an I-frame and avoids 0-frame MPEG-TS seeks
+      // Decode from the start of a TS slice to avoid skipping the desired frame.
       let ok = segSlice
         ? await runThumbAttempt(0, effectiveSeek)
         : await runThumbAttempt(effectiveSeek, 0);
 
-      if (!ok) {
+      if (!ok && !segSlice) {
         await fsp.unlink(tmpPath).catch(() => {});
-        const leadS = Math.min(effectiveSeek, segSlice ? effectiveSeek : 4);
+        const leadS = Math.min(effectiveSeek, 4);
         ok = await runThumbAttempt(effectiveSeek - leadS, leadS);
       }
       if (!ok && segSlice) {

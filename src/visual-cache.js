@@ -17,7 +17,7 @@ function digest(value) {
 
 export function visualCache(video, { refresh, signal, onHit, cacheDir = CACHE_DIR }) {
   const source = video.vodId || video.path;
-  const version = [1, video.sizeBytes, video.mtimeMs, video.durationS, video.vodStartUtcS,
+  const version = [3, video.sizeBytes, video.mtimeMs, video.durationS, video.vodStartUtcS,
     video.width, video.height, video.fps, process.env.DEADLOCK_PAUSE_SEARCH_SECONDS];
   return async (kind, dependencies, valid, compute) => {
     throwIfAborted(signal);

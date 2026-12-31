@@ -1672,7 +1672,13 @@ body.is-clip-mode #recalcTimingsBtn {
   cursor: pointer;
 }
 
+.clip-thumb-img:not([src]) {
+  visibility: hidden;
+}
+
 .clip-thumb-img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -2838,6 +2844,10 @@ body.is-clip-mode #recalcTimingsBtn {
   background: var(--brass);
   width: 4px;
   height: 16px;
+}
+
+.scrubber-marker:not(.is-snapped) {
+  background: repeating-linear-gradient(to bottom, var(--white) 0 3px, transparent 3px 5px);
 }
 
 .scrubber-marker:hover {
