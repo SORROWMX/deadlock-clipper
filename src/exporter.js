@@ -571,12 +571,20 @@ export async function generateThumbnail({
       return outPath;
     } catch (err) {
       await fsp.unlink(tmpPath).catch(() => {});
+      if (signal?.aborted || err?.code === 'JOB_CANCELLED' || err?.name === 'AbortError') {
+        throw createAbortError();
+      }
       throw err;
     } finally {
       release();
       if (segSlice) await segSlice.cleanup();
     }
-  }, { background: false, signal: reader });
+  }, { background: false, signal: reader }).catch((err) => {
+    if (reader?.aborted || err?.code === 'JOB_CANCELLED' || err?.name === 'AbortError') {
+      throw createAbortError();
+    }
+    throw err;
+  });
 }
 
 const cachePins = new Map();

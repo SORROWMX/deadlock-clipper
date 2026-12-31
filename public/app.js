@@ -1833,15 +1833,17 @@ function applyAnalysis(result, jobId = null, matchIndex = null) {
   state.clips = flatClips;
   rebuildClipIndex();
 
-  if (!partial && result.warning) {
-    showApiBanner({
-      kind: 'warn',
-      title: result.usedCache ? 'Использованы данные из кэша:' : 'Предупреждение:',
-      message: result.warning,
-      showMatchHint: false,
-    });
-  } else {
-    hideApiBanner();
+  if (!partial) {
+    if (result.warning) {
+      showApiBanner({
+        kind: 'warn',
+        title: result.usedCache ? 'Использованы данные из кэша:' : 'Предупреждение:',
+        message: result.warning,
+        showMatchHint: false,
+      });
+    } else {
+      hideApiBanner();
+    }
   }
 
   renderVodMeta(result);

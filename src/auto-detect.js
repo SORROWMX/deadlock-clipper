@@ -1449,17 +1449,17 @@ export async function analyzeVod({
       vodDurationS: video.durationS,
     });
 
+    const pauseSource = Array.isArray(info.match_pauses) ? 'match_pauses' : 'pause_aware_death_banner';
+    const offsetMethod = offsetTable.length > 1 ? pauseSource : calibration.method;
     return {
       matchId: Number(mId),
       heroId: player.hero_id ?? null,
       heroName: getHeroName(player.hero_id, heroMap),
       offsetS: calibration.offsetS,
       offsetTable,
-      offsetCalibrated: calibration.calibrated,
+      offsetCalibrated: isMatchOffsetCalibrated(calibration, offsetTable, pauseSource),
       onsetCalibrated: Boolean(calibration.onsetCalibrated),
-      offsetMethod: offsetTable.length > 1
-        ? (Array.isArray(info.match_pauses) ? 'match_pauses' : 'pause_aware_death_banner')
-        : calibration.method,
+      offsetMethod,
       offsetConfidence: calibration.confidence,
       matchedKills: calibration.matchedKills,
       startTimeUtc: startTimeUtcS ? new Date(startTimeUtcS * 1000).toISOString() : null,
@@ -1498,7 +1498,11 @@ export async function analyzeVod({
   return makeResult(matchesOut);
 }
 
-// The API can emit both an opening record (duration 0) and the completed pause.
+export function isMatchOffsetCalibrated(calibration, offsetTable, pauseSource = null) {
+  if (Boolean(calibration?.calibrated)) return true;
+  // Visually detected death-banner pauses confirm VOD alignment; raw API match_pauses alone do not.
+  return pauseSource !== 'match_pauses' && Array.isArray(offsetTable) && offsetTable.length > 1;
+}
 export function matchPauseTable(records) {
   if (!Array.isArray(records)) return null;
   const completed = new Map();
