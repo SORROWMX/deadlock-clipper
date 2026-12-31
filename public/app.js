@@ -28,6 +28,7 @@ const STAGE_LABELS = {
   probe: 'Проверка видео',
   detect: 'Автопоиск игрока',
   matches: 'Загрузка матчей',
+  match: 'Анализ',
   calibrate: 'Калибровка',
   thumbs: 'Превью',
   export: 'Экспорт',
@@ -1254,6 +1255,7 @@ async function handleDeleteAccount(id) {
 // Progress Panel
 function showProgress({ stage, percent = 0, message = '', current, total, status = 'running' }) {
   els.progressPanel.hidden = false;
+  els.progressPanel.classList.toggle('is-match-analysis', stage === 'match');
   els.progressPanel.classList.toggle('is-done', status === 'done');
   els.progressPanel.classList.toggle('is-error', status === 'error');
   els.progressPanel.classList.toggle('is-cancelled', status === 'cancelled');
@@ -1268,7 +1270,9 @@ function showProgress({ stage, percent = 0, message = '', current, total, status
 
   if (typeof current === 'number' && typeof total === 'number' && total > 0) {
     els.progressCount.hidden = false;
-    els.progressCount.textContent = `${current} / ${total}`;
+    els.progressCount.textContent = stage === 'match'
+      ? `Завершено ${current} из ${total}`
+      : `${current} / ${total}`;
   } else {
     els.progressCount.hidden = true;
   }

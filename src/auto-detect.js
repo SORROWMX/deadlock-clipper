@@ -1363,17 +1363,20 @@ export async function analyzeVod({
     matches,
   });
 
-  let completed = 0;
-  const analyzeMatch = async (mId, i, signal) => {
-    throwIfAborted(signal);
-    const basePct = 40 + Math.round((completed / totalMatches) * 55);
+  const reportMatches = ({ active, completed, total }) => {
+    const labels = active.map(index => `№${index + 1} (${matchIds[index]})`);
     emit({
       stage: 'match',
-      percent: basePct,
-      current: i + 1,
-      total: totalMatches,
-      message: `Анализ матча ${mId} (${i + 1}/${totalMatches})...`,
+      percent: 40 + Math.round(completed / total * 55),
+      current: completed,
+      total,
+      message: labels.length > 1 ? `Параллельный анализ матчей ${labels.join(' и ')}`
+        : labels.length ? `Анализ матча ${labels[0]}`
+        : completed === total ? 'Все матчи обработаны' : 'Подготовка следующего матча…',
     });
+  };
+  const analyzeMatch = async (mId, i, signal) => {
+    throwIfAborted(signal);
 
     let metadata;
     if (cleanMatchId && mId === cleanMatchId && preloadedMetadata) {
@@ -1469,18 +1472,10 @@ export async function analyzeVod({
     };
   };
 
-  const matchesOut = await runAnalysisMatches(matchIds, { signal, allowSteam }, async (id, index, workerSignal) => {
+  const matchesOut = await runAnalysisMatches(matchIds, { signal, allowSteam, onProgress: reportMatches }, async (id, index, workerSignal) => {
     const match = await analyzeMatch(id, index, workerSignal);
     throwIfAborted(workerSignal);
-    completed++;
     if (match) onMatch?.({ index, total: totalMatches, result: makeResult([match]) });
-    emit({
-      stage: 'match',
-      percent: 40 + Math.round(completed / totalMatches * 55),
-      current: completed,
-      total: totalMatches,
-      message: `Обработано матчей: ${completed}/${totalMatches}`,
-    });
     return match;
   });
 

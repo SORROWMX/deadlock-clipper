@@ -42,7 +42,7 @@ export function runAnalysisFfmpeg(exe, args, opts = {}) {
 
 // Each worker owns at most one match. On failure stop the sibling and wait
 // for cleanup before allowing the job to emit its terminal event.
-export async function runAnalysisMatches(ids, { signal, allowSteam }, analyze) {
+export async function runAnalysisMatches(ids, { signal, allowSteam, onProgress }, analyze) {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   throwIfAborted(signal);
@@ -50,11 +50,20 @@ export async function runAnalysisMatches(ids, { signal, allowSteam }, analyze) {
   let next = 0;
   let error;
   const results = new Array(ids.length);
+  const active = new Set();
+  let completed = 0;
+  const report = () => onProgress?.({ active: [...active], completed, total: ids.length });
   async function worker() {
     while (!controller.signal.aborted && next < ids.length) {
       const index = next++;
       try {
+        active.add(index);
+        report();
         results[index] = await analyze(ids[index], index, controller.signal);
+        if (controller.signal.aborted) return;
+        active.delete(index);
+        completed++;
+        report();
       } catch (err) {
         error ??= err;
         cancel();

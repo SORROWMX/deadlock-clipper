@@ -38,6 +38,26 @@ test('matches can finish out of order while the final timeline stays ordered', a
   assert.equal(finished[0], 2);
 });
 
+test('progress tracks active matches and counts completions in finish order', async () => {
+  const updates = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await runAnalysisMatches([101, 102, 103], {
+    onProgress: ({ active, completed, total }) => {
+      assert.equal(total, 3);
+      updates.push([active, completed]);
+    },
+  }, async id => {
+    if (id === 101) await gate;
+    if (id === 103) release();
+    return id;
+  });
+  assert.deepEqual(updates.slice(0, 4), [
+    [[0], 0], [[0, 1], 0], [[0], 1], [[0, 2], 1],
+  ]);
+  assert.deepEqual(updates.at(-1), [[], 3]);
+});
+
 test('Steam-enabled analysis never starts a speculative second request', async () => {
   const started = [];
   await assert.rejects(runAnalysisMatches([1, 2], { allowSteam: true }, async id => {

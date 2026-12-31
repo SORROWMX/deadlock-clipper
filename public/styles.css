@@ -1413,6 +1413,14 @@ body.is-clip-mode #recalcTimingsBtn {
   white-space: nowrap;
 }
 
+.is-match-analysis .progress-head {
+  flex-wrap: wrap;
+}
+
+.is-match-analysis .progress-message {
+  white-space: normal;
+}
+
 .progress-stats {
   display: flex;
   align-items: center;
