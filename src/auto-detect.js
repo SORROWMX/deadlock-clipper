@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { visualCache, markSampleFailed } from './visual-cache.js';
-import { scoreKillHud, killHudOnsets } from './hud-score.js';
+import { HUD_FRAME_BYTES, hudCropFilter, scoreWideKillHud, wideHudOnsets } from './hud-score.js';
 import { FFMPEG_PATH, probeVideo, createAbortError, throwIfAborted } from './ffprobe.js';
 import { runAnalysisFfmpeg, runAnalysisMatches } from './analysis-pool.js';
 import {
@@ -29,9 +29,6 @@ import {
 } from './twitch-vod.js';
 import { scanMatchIdsInVod } from './hud-ocr.js';
 
-const BADGE_W = 32;
-const BADGE_H = 32;
-const FRAME_BYTES = BADGE_W * BADGE_H * 3;
 const DEFAULT_PRE_MATCH_ESTIMATE_S = 55;
 
 // HUD size follows frame height. Keep the samples centered even on wide VODs.
@@ -245,7 +242,7 @@ export async function sampleCenterBadgeScores(
     '-ss', seekPosS.toFixed(2),
     '-t', safeDuration.toFixed(2),
     '-i', inputPath,
-    '-vf', `fps=${safeFps},${hudCrop(0.12, 0.19, 0.20)},scale=${BADGE_W}:${BADGE_H}:flags=area`,
+    '-vf', `fps=${safeFps},${hudCropFilter()}`,
     '-f', 'rawvideo',
     '-pix_fmt', 'rgb24',
     'pipe:1',
@@ -262,12 +259,12 @@ export async function sampleCenterBadgeScores(
     if (segSlice) await segSlice.cleanup();
   }
 
-  const frameCount = rawBuf.length / FRAME_BYTES;
+  const frameCount = rawBuf.length / HUD_FRAME_BYTES;
   if (!Number.isInteger(frameCount) || !frameCount) markSampleFailed();
   if (!Number.isInteger(frameCount)) return [];
   const frames = [];
   for (let i = 0; i < frameCount; i++) {
-    const metrics = scoreKillHud(rawBuf, i * FRAME_BYTES);
+    const metrics = scoreWideKillHud(rawBuf, i * HUD_FRAME_BYTES);
     frames.push({
       t: Math.round((safeStart + i / safeFps) * 100) / 100,
       idx: i,
@@ -639,7 +636,7 @@ export function alignHudOnsets(windows, estimate, radius) {
   const votes = [];
   for (const w of windows) {
     if (votes.length && w.expectedVodS - votes.at(-1).time < 5) continue;
-    const deltas = killHudOnsets(w.dense).map(t => t - w.expectedVodS)
+    const deltas = wideHudOnsets(w.dense).map(t => t - w.expectedVodS)
       .filter(delta => Math.abs(delta) <= radius + 0.5);
     if (deltas.length) votes.push({ time: w.expectedVodS, deltas });
   }

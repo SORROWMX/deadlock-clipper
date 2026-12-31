@@ -1,4 +1,4 @@
-import { clipHudOnsets } from './hud-score.js';
+import { HUD_FRAME_BYTES, hudCropFilter, clipHudOnsets } from './hud-score.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -389,8 +389,6 @@ function buildKillMarkersForClip(clip, durS) {
   return items;
 }
 
-const SNAP_W = 64;
-const SNAP_H = 32;
 const SNAP_FPS = 10;
 
 export async function refineMarkersToKillFrames(filePath, markers, preset, durationS, signal = null, sourceAspect = 16 / 9) {
@@ -411,7 +409,7 @@ export async function refineMarkersToKillFrames(filePath, markers, preset, durat
     : preset === 'blur_bg_killfeed'
       ? `crop=iw:${Math.min(1240, fgHeight)}:0:680,`
       : '';
-  const vf = `fps=${SNAP_FPS},${outerCrop}crop='min(iw,ih*16/9*0.24)':ih*0.19:(iw-ow)/2:ih*0.20,scale=${SNAP_W}:${SNAP_H}:flags=area`;
+  const vf = `fps=${SNAP_FPS},${hudCropFilter(outerCrop)}`;
   let buf;
   try {
     buf = await runRawStdout(FFMPEG_PATH, [
@@ -423,9 +421,7 @@ export async function refineMarkersToKillFrames(filePath, markers, preset, durat
     console.warn('[CapCut] Marker scan failed', err.code || err.signal);
     return markers;
   }
-  const totalPx = SNAP_W * SNAP_H;
-  const frameBytes = totalPx * 3;
-  const count = buf.length / frameBytes;
+  const count = buf.length / HUD_FRAME_BYTES;
   if (!Number.isInteger(count) || count < 4) return markers;
   return alignClipMarkers(markers, clipHudOnsets(buf, SNAP_FPS, winStart), durationS);
 }
