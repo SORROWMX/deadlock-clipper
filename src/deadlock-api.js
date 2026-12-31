@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, CACHE_DIR, SEGMENTS_DIR, THUMBS_DIR, PREVIEWS_DIR, ACCOUNTS_FILE } from './ffprobe.js';
+import { DATA_DIR, CACHE_DIR, SEGMENTS_DIR, THUMBS_DIR, PREVIEWS_DIR, ACCOUNTS_FILE, readJsonSafe, writeJsonAtomic } from './ffprobe.js';
 import { getEffectiveApiKey } from './settings.js';
+import { readStoredJson, serializeUpdates } from './json-store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,11 +18,33 @@ const HEROES_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HISTORY_TTL_MS = 10 * 60 * 1000;
 const STEAM_ID64_BASE = 76561197960265728n;
 
+const MAX_MATCH_MEM_CACHE = 6;
 const matchMetadataMemCache = new Map();
 const historyMemCache = new Map();
 let heroMapMemCache = null;
 let heroFetchFailedAt = 0;
 const HERO_RETRY_COOLDOWN_MS = 15 * 60 * 1000;
+
+function getMatchMemCache(id) {
+  if (!matchMetadataMemCache.has(id)) return undefined;
+  const val = matchMetadataMemCache.get(id);
+  // Refresh LRU order
+  matchMetadataMemCache.delete(id);
+  matchMetadataMemCache.set(id, val);
+  return val;
+}
+
+function setMatchMemCache(id, data) {
+  if (matchMetadataMemCache.has(id)) {
+    matchMetadataMemCache.delete(id);
+  }
+  matchMetadataMemCache.set(id, data);
+  while (matchMetadataMemCache.size > MAX_MATCH_MEM_CACHE) {
+    const oldestKey = matchMetadataMemCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    matchMetadataMemCache.delete(oldestKey);
+  }
+}
 
 // Bundled offline fallback hero catalog (65 heroes) so portable copies resolve real names with zero network
 function loadBundledHeroNames() {
@@ -102,21 +125,7 @@ export async function clearApiCaches() {
   return { files, bytes };
 }
 
-async function readJsonSafe(filePath, fallback = null) {
-  try {
-    const raw = await fsp.readFile(filePath, 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
-
-async function writeJsonAtomic(filePath, data) {
-  await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fsp.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  await fsp.rename(tmpPath, filePath);
-}
+// Shared readJsonSafe/writeJsonAtomic imported from ./ffprobe.js
 
 function buildApiHeaders() {
   const headers = {
@@ -282,8 +291,9 @@ function normalizeAccount(entry) {
 
 export async function loadAccounts() {
   ensureDataDirs();
-  const data = await readJsonSafe(ACCOUNTS_FILE, []);
-  const arr = Array.isArray(data) ? data : (Array.isArray(data?.accounts) ? data.accounts : []);
+  const data = await readStoredJson(ACCOUNTS_FILE, []);
+  const arr = Array.isArray(data) ? data : data?.accounts;
+  if (!Array.isArray(arr)) throw new Error('Неверный формат файла аккаунтов');
   const seen = new Set();
   const normalized = [];
   for (const item of arr) {
@@ -296,31 +306,27 @@ export async function loadAccounts() {
   return normalized.sort((a, b) => Date.parse(b.lastSeen || 0) - Date.parse(a.lastSeen || 0));
 }
 
-export async function saveAccount({ steamId3, name }) {
-  const cleanId = normalizeSteamId3(steamId3);
+const updateAccounts = serializeUpdates(async (mutate) => {
   const accounts = await loadAccounts();
-  const now = new Date().toISOString();
-  const existingIdx = accounts.findIndex((a) => a.steamId3 === cleanId);
-  const cleanName = String(name || '').trim();
-
-  if (existingIdx >= 0) {
-    accounts[existingIdx] = {
-      ...accounts[existingIdx],
-      steamId3: cleanId,
-      name: cleanName || accounts[existingIdx].name || `Player ${cleanId}`,
-      lastSeen: now,
-    };
-  } else {
-    accounts.unshift({
-      steamId3: cleanId,
-      name: cleanName || `Player ${cleanId}`,
-      lastSeen: now,
-    });
-  }
-
+  if (mutate(accounts) === false) return;
   accounts.sort((a, b) => Date.parse(b.lastSeen || 0) - Date.parse(a.lastSeen || 0));
   await writeJsonAtomic(ACCOUNTS_FILE, accounts);
   return accounts;
+});
+
+export async function saveAccount({ steamId3, name }) {
+  const cleanId = normalizeSteamId3(steamId3);
+  const cleanName = String(name || '').trim();
+  return updateAccounts((accounts) => {
+    const account = accounts.find((a) => a.steamId3 === cleanId);
+    const next = {
+      steamId3: cleanId,
+      name: cleanName || account?.name || `Player ${cleanId}`,
+      lastSeen: new Date().toISOString(),
+    };
+    if (account) Object.assign(account, next);
+    else accounts.unshift(next);
+  });
 }
 
 export async function findAccountByTwitchLogin(login) {
@@ -334,7 +340,10 @@ export async function linkTwitchLoginToAccount(login, steamId3, name = '') {
   const cleanLogin = String(login || '').trim().toLowerCase();
   if (!cleanLogin) return null;
   const cleanId = normalizeSteamId3(steamId3);
-  const accounts = await loadAccounts();
+  return updateAccounts((accounts) => linkLogin(accounts, cleanLogin, cleanId, name));
+}
+
+function linkLogin(accounts, cleanLogin, cleanId, name) {
   const now = new Date().toISOString();
 
   // Remove this login from any previously linked account so channel mapping stays 1:1
@@ -363,10 +372,6 @@ export async function linkTwitchLoginToAccount(login, steamId3, name = '') {
       twitchLogins: [cleanLogin],
     });
   }
-
-  accounts.sort((a, b) => Date.parse(b.lastSeen || 0) - Date.parse(a.lastSeen || 0));
-  await writeJsonAtomic(ACCOUNTS_FILE, accounts);
-  return accounts;
 }
 
 export async function touchAccount(steamId3, name = '') {
@@ -376,15 +381,12 @@ export async function touchAccount(steamId3, name = '') {
   } catch {
     return;
   }
-  const accounts = await loadAccounts();
-  const idx = accounts.findIndex((a) => a.steamId3 === cleanId);
-  if (idx < 0) return;
-  accounts[idx].lastSeen = new Date().toISOString();
-  if (name && (!accounts[idx].name || accounts[idx].name.startsWith('Player '))) {
-    accounts[idx].name = String(name).trim();
-  }
-  accounts.sort((a, b) => Date.parse(b.lastSeen || 0) - Date.parse(a.lastSeen || 0));
-  await writeJsonAtomic(ACCOUNTS_FILE, accounts);
+  await updateAccounts((accounts) => {
+    const account = accounts.find((a) => a.steamId3 === cleanId);
+    if (!account) return false;
+    account.lastSeen = new Date().toISOString();
+    if (name && (!account.name || account.name.startsWith('Player '))) account.name = String(name).trim();
+  });
 }
 
 export async function deleteAccount(steamId3) {
@@ -394,10 +396,10 @@ export async function deleteAccount(steamId3) {
   } catch {
     cleanId = String(steamId3 ?? '').replace(/\D+/g, '').trim();
   }
-  const accounts = await loadAccounts();
-  const next = accounts.filter((a) => a.steamId3 !== cleanId);
-  await writeJsonAtomic(ACCOUNTS_FILE, next);
-  return next;
+  return updateAccounts((accounts) => {
+    const idx = accounts.findIndex((a) => a.steamId3 === cleanId);
+    if (idx >= 0) accounts.splice(idx, 1);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -511,15 +513,16 @@ export async function fetchMatchMetadata(matchId, { allowSteam = false, cacheOnl
     throw new Error('Некорректный Match ID');
   }
 
-  if (matchMetadataMemCache.has(cleanId)) {
-    return matchMetadataMemCache.get(cleanId);
+  const memHit = getMatchMemCache(cleanId);
+  if (memHit) {
+    return memHit;
   }
 
   ensureDataDirs();
   const cacheFile = path.join(CACHE_DIR, `match_${cleanId}.json`);
   const cached = await readJsonSafe(cacheFile, null);
   if (cached && (cached.match_info || cached.players)) {
-    matchMetadataMemCache.set(cleanId, cached);
+    setMatchMemCache(cleanId, cached);
     return cached;
   }
 
@@ -559,8 +562,9 @@ export async function fetchMatchMetadata(matchId, { allowSteam = false, cacheOnl
     throw new Error(`Пустые метаданные матча ${cleanId}`);
   }
 
-  matchMetadataMemCache.set(cleanId, data);
-  await writeJsonAtomic(cacheFile, data);
+  setMatchMemCache(cleanId, data);
+  // Compact JSON saves ~30-40% disk space and serialization overhead on 4-8 MB match files
+  await writeJsonAtomic(cacheFile, data, { pretty: false });
   return data;
 }
 
@@ -570,7 +574,7 @@ export async function checkMatchCache(matchId) {
     throw new Error('Некорректный Match ID');
   }
 
-  if (matchMetadataMemCache.has(cleanId)) {
+  if (getMatchMemCache(cleanId)) {
     return { matchId: cleanId, inLocalCache: true, inS3: null, status: 'local' };
   }
 
@@ -578,7 +582,7 @@ export async function checkMatchCache(matchId) {
   const cacheFile = path.join(CACHE_DIR, `match_${cleanId}.json`);
   const cached = await readJsonSafe(cacheFile, null);
   if (cached && (cached.match_info || cached.players)) {
-    matchMetadataMemCache.set(cleanId, cached);
+    setMatchMemCache(cleanId, cached);
     return { matchId: cleanId, inLocalCache: true, inS3: null, status: 'local' };
   }
 
@@ -673,16 +677,15 @@ function inferKillMethods(sortedStats, kills) {
     }
     if (countInInterval !== 1) continue;
 
-    const dMelee = (Number(next.melee_kills) || 0) - (Number(prev?.melee_kills) || 0);
-    const dHeadshot = (Number(next.headshot_kills) || 0) - (Number(prev?.headshot_kills) || 0);
-    const dAbility = (Number(next.ability_kills) || 0) - (Number(prev?.ability_kills) || 0);
+    // Missing counters are not evidence of a zero baseline in a later snapshot.
     const hits = [];
-    if (dMelee >= 1) hits.push('melee');
-    if (dHeadshot >= 1) hits.push('headshot');
-    if (dAbility >= 1) hits.push('ability');
-    if (hits.length === 1) {
-      k.killMethod = hits[0];
+    for (const method of ['melee', 'headshot', 'ability']) {
+      const field = method + '_kills';
+      if (next[field] == null || (prev && prev[field] == null)) continue;
+      const delta = Number(next[field]) - (prev ? Number(prev[field]) : 0);
+      if (delta !== 0) hits.push({ method, delta });
     }
+    if (hits.length === 1 && hits[0].delta === 1) k.killMethod = hits[0].method;
   }
 }
 
@@ -704,7 +707,7 @@ export function extractKillsForPlayer(metadata, accountId, heroMap = null) {
 
   const midBossTimes = (Array.isArray(info.mid_boss) ? info.mid_boss : [])
     .map((b) => Number(b?.destroyed_time_s))
-    .filter((t) => Number.isFinite(t));
+    .filter((t) => Number.isFinite(t) && t > 0);
 
   const teammateDeaths = [];
   for (const mate of players) {
@@ -744,7 +747,7 @@ export function extractKillsForPlayer(metadata, accountId, heroMap = null) {
       const netWorthDiff = Math.round(victimNw - playerNw);
       const isHighValueTarget = playerNw > 0 && (victimNw >= playerNw * 1.25 || netWorthDiff >= 6000);
 
-      const isMidBoss = midBossTimes.some((bt) => Math.abs(bt - gameTimeS) <= 35);
+      const nearMidBossTime = midBossTimes.some((bt) => Math.abs(bt - gameTimeS) <= 35);
       const isLateGame = deathDurationS >= 55;
       const isTrade = ownDeathTimes.some((dt) => dt >= gameTimeS - 1 && dt <= gameTimeS + 5);
 
@@ -774,7 +777,7 @@ export function extractKillsForPlayer(metadata, accountId, heroMap = null) {
         distanceM,
         netWorthDiff,
         isHighValueTarget,
-        isMidBoss,
+        nearMidBossTime,
         isLateGame,
         isTrade,
         isRevenge,
@@ -845,13 +848,13 @@ export function resolveOffsetFromTable(offsetTable, fallbackOffsetS, gameTimeS) 
 const TAG_PRIORITY = {
   'Ваншот': 100,
   'Размен': 95,
-  'Мид-босс': 90,
+  'Мид-босс ±35 с': 60,
   'Мили': 85,
   'Хедшот': 82,
   'Дальний': 80,
   'Жирная цель': 78,
   'Месть': 75,
-  'Ульта': 72,
+  'Способность': 72,
   'В упор': 70,
   'Бёрст': 68,
   'Лейт': 60,
@@ -919,8 +922,8 @@ export function scoreClipHighlight(clip, kills) {
     tagSet.add('Хедшот');
   } else if (bestMethod === 'ability') {
     score += 4;
-    scoreReasons.push({ label: 'Ульта', pts: 4 });
-    tagSet.add('Ульта');
+    scoreReasons.push({ label: 'Способность', pts: 4 });
+    tagSet.add('Способность');
   }
 
   // Best distance
@@ -947,10 +950,9 @@ export function scoreClipHighlight(clip, kills) {
     scoreReasons.push({ label: 'Жирная цель', pts: 12 });
     tagSet.add('Жирная цель');
   }
-  if (list.some((k) => k.isMidBoss)) {
-    score += 15;
-    scoreReasons.push({ label: 'Мид-босс', pts: 15 });
-    tagSet.add('Мид-босс');
+  // Time proximity alone cannot establish that the fight took place at the pit.
+  if (list.some((k) => k.nearMidBossTime)) {
+    tagSet.add('Мид-босс ±35 с');
   }
   if (list.some((k) => k.isLateGame)) {
     score += 6;
@@ -1011,10 +1013,12 @@ export function mergeKillsIntoClips(
   return groups.map((group) => {
     const first = group[0];
     const last = group[group.length - 1];
-    const firstOff = first.resolvedOffsetS ?? resolveOffsetFromTable(offsetTable, offsetS, first.gameTimeS);
-    const lastOff = last.resolvedOffsetS ?? resolveOffsetFromTable(offsetTable, offsetS, last.gameTimeS);
-    const vodEventS = Math.round((firstOff + first.gameTimeS) * 10) / 10;
-    const vodLastEventS = Math.round((lastOff + last.gameTimeS) * 10) / 10;
+    const eventTimes = group.map((kill) => {
+      const offset = kill.resolvedOffsetS ?? resolveOffsetFromTable(offsetTable, offsetS, kill.gameTimeS);
+      return Math.round((offset + kill.gameTimeS) * 10) / 10;
+    });
+    const vodEventS = eventTimes[0];
+    const vodLastEventS = eventTimes[eventTimes.length - 1];
     const rawStart = vodEventS - prePadS;
     const rawEnd = vodLastEventS + postPadS;
     const vodStartS = Math.round(Math.max(0, rawStart) * 10) / 10;
@@ -1031,9 +1035,11 @@ export function mergeKillsIntoClips(
       vodStartS,
       vodEndS,
       vodEventS,
+      vodLastEventS,
       killCount: group.length,
       multiLabel: formatMultiLabel(group.length),
-      victims: group.map((k) => ({
+      victims: group.map((k, index) => ({
+        vodEventS: eventTimes[index],
         accountId: k.victimAccountId,
         heroId: k.victimHeroId,
         heroName: k.victimHeroName,

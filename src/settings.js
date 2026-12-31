@@ -1,7 +1,6 @@
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
-import path from 'node:path';
-import { DATA_DIR, SETTINGS_FILE } from './ffprobe.js';
+import { SETTINGS_FILE, writeJsonAtomic } from './ffprobe.js';
+import { readStoredJson, serializeUpdates } from './json-store.js';
 
 export const DEFAULT_SEGMENT_CACHE_MAX_MB = 1536;
 export const MIN_SEGMENT_CACHE_MAX_MB = 128;
@@ -45,8 +44,10 @@ export function getSettings() {
   return { ...settingsCache };
 }
 
-export async function saveSettings(patch = {}) {
-  const current = getSettings();
+export const saveSettings = serializeUpdates(async (patch = {}) => {
+  const raw = await readStoredJson(SETTINGS_FILE, DEFAULT_SETTINGS);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Неверный формат настроек');
+  const current = normalizeSettings(raw);
   let nextKey = current.deadlockApiKey;
 
   if (patch.clearApiKey === true) {
@@ -75,14 +76,11 @@ export async function saveSettings(patch = {}) {
     segmentCacheMaxMb: nextMaxMb,
   };
 
-  await fsp.mkdir(DATA_DIR, { recursive: true });
-  const tmpPath = `${SETTINGS_FILE}.${process.pid}.${Date.now()}.tmp`;
-  await fsp.writeFile(tmpPath, JSON.stringify(next, null, 2), 'utf8');
-  await fsp.rename(tmpPath, SETTINGS_FILE);
+  await writeJsonAtomic(SETTINGS_FILE, next, { pretty: true });
 
   settingsCache = next;
   return { ...next };
-}
+});
 
 export function getEffectiveApiKey() {
   const s = getSettings();

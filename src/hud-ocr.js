@@ -1,38 +1,10 @@
-import { execFile } from 'node:child_process';
-import { FFMPEG_PATH, createAbortError } from './ffprobe.js';
+import { FFMPEG_PATH, createAbortError, runRawStdout } from './ffprobe.js';
 import { fetchSegmentForWindow, getCachedSegmentTimes } from './twitch-vod.js';
 
 function isAbortError(err) {
   return Boolean(err && (err.code === 'JOB_CANCELLED' || err.name === 'AbortError'));
 }
 
-function runBinary(exe, args, { timeoutMs = 15_000, maxBuffer = 256 * 1024, signal = null } = {}) {
-  if (signal?.aborted) return Promise.reject(createAbortError());
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const child = execFile(
-      exe,
-      args,
-      { windowsHide: true, timeout: timeoutMs, maxBuffer, encoding: 'buffer' },
-      (err, stdout) => {
-        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
-        if (settled) return;
-        settled = true;
-        if (err) return reject(err);
-        resolve(stdout);
-      }
-    );
-    const onAbort = signal
-      ? () => {
-          if (settled) return;
-          settled = true;
-          try { child.kill('SIGKILL'); } catch {}
-          reject(createAbortError());
-        }
-      : null;
-    if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
 
 // Normalized 4x5 (and 3x5 for '1') grayscale templates extracted from real Deadlock
 // bottom-right HUD ("МАТЧ: <id>") at 1280x720. Works on both Russian ("МАТЧ:") and
@@ -257,6 +229,18 @@ export function decodeMatchIdBuffer(grayBuf) {
   return best;
 }
 
+// Anchor HUD digits to the bottom right. The HUD scale follows frame height.
+// exact=1 prevents YUV chroma alignment from truncating the 11th row.
+function matchIdCrop(width, height) {
+  const scale = height / CROP_REF_H;
+  const x = Math.max(0, width - Math.round((CROP_REF_W - CROP_X0) * scale));
+  const y = Math.max(0, height - Math.round((CROP_REF_H - CROP_Y0) * scale));
+  const w = Math.min(width - x, Math.max(1, Math.round(STRIP_W * scale)));
+  const h = Math.min(height - y, Math.max(1, Math.round(STRIP_H * scale)));
+  const crop = `crop=${w}:${h}:${x}:${y}:exact=1`;
+  return w === STRIP_W && h === STRIP_H ? crop : `${crop},scale=${STRIP_W}:${STRIP_H}:flags=bilinear`;
+}
+
 async function grabCornerGray(videoPath, timeS, { width = 1280, height = 720, isRemote = false, vodId = null, signal = null } = {}) {
   let inputPath = videoPath;
   let seekS = Math.max(0, timeS);
@@ -272,14 +256,7 @@ async function grabCornerGray(videoPath, timeS, { width = 1280, height = 720, is
       }
     }
 
-    const useNativeCrop = width >= 640 && height >= 360;
-    const cx = Math.max(0, Math.round((CROP_X0 / CROP_REF_W) * width));
-    const cy = Math.max(0, Math.round((CROP_Y0 / CROP_REF_H) * height));
-    const cw = Math.max(16, Math.min(width - cx, Math.round((STRIP_W / CROP_REF_W) * width)));
-    const ch = Math.max(8, Math.min(height - cy, Math.round((STRIP_H / CROP_REF_H) * height)));
-    const vf = useNativeCrop && width === CROP_REF_W && height === CROP_REF_H
-      ? `crop=${STRIP_W}:${STRIP_H}:${CROP_X0}:${CROP_Y0},format=gray`
-      : `crop=${cw}:${ch}:${cx}:${cy},scale=${STRIP_W}:${STRIP_H}:flags=bilinear,format=gray`;
+    const vf = `${matchIdCrop(width, height)},format=gray`;
 
     const args = ['-hide_banner', '-loglevel', 'error'];
     if (isRemote && !cleanupSlice) {
@@ -287,7 +264,7 @@ async function grabCornerGray(videoPath, timeS, { width = 1280, height = 720, is
     }
     args.push('-ss', seekS.toFixed(2), '-i', inputPath, '-vf', vf, '-frames:v', '1', '-f', 'rawvideo', 'pipe:1');
 
-    const buf = await runBinary(FFMPEG_PATH, args, {
+    const buf = await runRawStdout(FFMPEG_PATH, args, {
       timeoutMs: isRemote ? 15_000 : 8_000,
       maxBuffer: 256 * 1024,
       signal,
@@ -298,7 +275,7 @@ async function grabCornerGray(videoPath, timeS, { width = 1280, height = 720, is
     if (isAbortError(err)) throw err;
     return null;
   } finally {
-    if (cleanupSlice) cleanupSlice();
+    if (cleanupSlice) await cleanupSlice();
   }
 }
 
@@ -466,13 +443,7 @@ async function readFramesFromSegment(videoPath, timeS, { width = 1280, height = 
     if (!seg || !seg.filePath) return [];
     cleanupSlice = seg.cleanup;
 
-    const cx = Math.max(0, Math.round((CROP_X0 / CROP_REF_W) * width));
-    const cy = Math.max(0, Math.round((CROP_Y0 / CROP_REF_H) * height));
-    const cw = Math.max(16, Math.min(width - cx, Math.round((STRIP_W / CROP_REF_W) * width)));
-    const ch = Math.max(8, Math.min(height - cy, Math.round((STRIP_H / CROP_REF_H) * height)));
-    const cropFilter = width === CROP_REF_W && height === CROP_REF_H
-      ? `crop=${STRIP_W}:${STRIP_H}:${CROP_X0}:${CROP_Y0}`
-      : `crop=${cw}:${ch}:${cx}:${cy},scale=${STRIP_W}:${STRIP_H}:flags=bilinear`;
+    const cropFilter = matchIdCrop(width, height);
 
     // Extract up to 5 frames spaced ~2s apart inside the ~10s segment in ONE FFmpeg call
     // (0 extra network bytes, massively boosts consensus against glare/TAB/ESC)
@@ -485,7 +456,7 @@ async function readFramesFromSegment(videoPath, timeS, { width = 1280, height = 
       '-frames:v', '5',
       '-f', 'rawvideo', 'pipe:1',
     ];
-    const buf = await runBinary(FFMPEG_PATH, args, {
+    const buf = await runRawStdout(FFMPEG_PATH, args, {
       timeoutMs: 10_000,
       maxBuffer: frameBytes * 10,
       signal,
@@ -503,7 +474,7 @@ async function readFramesFromSegment(videoPath, timeS, { width = 1280, height = 
     if (isAbortError(err)) throw err;
     return [];
   } finally {
-    if (cleanupSlice) cleanupSlice();
+    if (cleanupSlice) await cleanupSlice();
   }
 }
 

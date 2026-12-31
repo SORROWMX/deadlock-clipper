@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -74,26 +75,92 @@ export function throwIfAborted(signal) {
   }
 }
 
-export function runProcess(exe, args, { timeoutMs = 30_000, maxBuffer = 16 * 1024 * 1024, signal = null } = {}) {
+export async function readJsonSafe(filePath, fallback = null) {
+  try {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+// Concurrent renames onto the same file can fail with EPERM on Windows.
+const jsonWrites = new Map();
+export async function writeJsonAtomic(filePath, data, { pretty = false } = {}) {
+  const key = path.resolve(filePath);
+  const payload = typeof data === 'string'
+    ? data
+    : JSON.stringify(data, null, pretty ? 2 : 0);
+  const previous = jsonWrites.get(key);
+  const pending = (previous || Promise.resolve()).catch(() => {}).then(() => replaceJson(key, payload));
+  jsonWrites.set(key, pending);
+  try {
+    await pending;
+  } finally {
+    if (jsonWrites.get(key) === pending) jsonWrites.delete(key);
+  }
+}
+
+async function replaceJson(filePath, payload) {
+  await fsp.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    await fsp.writeFile(tmpPath, payload, 'utf8');
+    await fsp.rename(tmpPath, filePath);
+  } catch (err) {
+    await fsp.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+// Publish completed renders without replacing an earlier export. CapCut imports
+// always use independent copies so edits to the source cannot alter a project.
+export async function publishMedia(source, destination, { temporary = false } = {}) {
+  const { dir, name, ext } = path.parse(destination);
+  let link = temporary;
+  for (let n = 1; ; n++) {
+    const target = n === 1 ? destination : path.join(dir, `${name}_${n}${ext}`);
+    try {
+      if (link) {
+        try {
+          await fsp.link(source, target);
+        } catch (err) {
+          if (!['EPERM', 'ENOSYS', 'ENOTSUP', 'EXDEV', 'EINVAL'].includes(err.code)) throw err;
+          link = false;
+        }
+      }
+      if (!link) await fsp.copyFile(source, target, fs.constants.COPYFILE_EXCL);
+      return target;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+  }
+}
+
+export function runProcess(exe, args, { timeoutMs = 30_000, maxBuffer = 16 * 1024 * 1024, signal = null, encoding = undefined } = {}) {
   if (signal?.aborted) {
     return Promise.reject(createAbortError());
   }
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let cancelled = false;
+    const opts = {
+      windowsHide: true,
+      timeout: timeoutMs,
+      maxBuffer,
+    };
+    if (encoding !== undefined) {
+      opts.encoding = encoding;
+    }
     const child = execFile(
       exe,
       args,
-      {
-        windowsHide: true,
-        timeout: timeoutMs,
-        maxBuffer,
-      },
+      opts,
       (err, stdout, stderr) => {
         if (onAbort && signal) {
           signal.removeEventListener('abort', onAbort);
         }
-        if (settled) return;
-        settled = true;
+        // Free the worker slot and remove temporary files only after the child exits.
+        if (cancelled) return reject(createAbortError());
         if (err) {
           err.stdout = stdout;
           err.stderr = stderr;
@@ -106,10 +173,8 @@ export function runProcess(exe, args, { timeoutMs = 30_000, maxBuffer = 16 * 102
 
     const onAbort = signal
       ? () => {
-          if (settled) return;
-          settled = true;
+          cancelled = true;
           try { child.kill('SIGKILL'); } catch {}
-          reject(createAbortError());
         }
       : null;
 
@@ -117,6 +182,12 @@ export function runProcess(exe, args, { timeoutMs = 30_000, maxBuffer = 16 * 102
       signal.addEventListener('abort', onAbort, { once: true });
     }
   });
+}
+
+// execFile rejects failed, timed-out and truncated commands; never score partial output.
+export async function runRawStdout(exe, args, options = {}) {
+  const { stdout } = await runProcess(exe, args, { ...options, encoding: 'buffer' });
+  return stdout;
 }
 
 export function checkBinariesExist() {
@@ -278,7 +349,8 @@ async function probeTimedId3Packets(videoPath, dataStreamIndex) {
   return null;
 }
 
-export async function probeVideo(videoPath) {
+export async function probeVideo(videoPath, { lightweight = false, signal = null } = {}) {
+  throwIfAborted(signal);
   const absPath = path.resolve(videoPath);
   const stat = await fsp.stat(absPath);
   if (!stat.isFile()) {
@@ -286,7 +358,7 @@ export async function probeVideo(videoPath) {
   }
 
   // Fast cache hit keyed by (absPath, size, mtimeMs) — skips spawning ffprobe on repeat preview/export
-  const cached = probeVideoCache.get(absPath);
+  const cached = !lightweight && probeVideoCache.get(absPath);
   if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
     return { ...cached.data };
   }
@@ -300,11 +372,12 @@ export async function probeVideo(videoPath) {
     [
       '-v', 'quiet',
       '-print_format', 'json',
-      '-show_format',
-      '-show_streams',
+      ...(lightweight
+        ? ['-show_entries', 'format=duration,format_name,start_time:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration,start_time,sample_rate,channels']
+        : ['-show_format', '-show_streams']),
       absPath,
     ],
-    { timeoutMs: 20_000, maxBuffer: 8 * 1024 * 1024 }
+    { timeoutMs: 20_000, maxBuffer: 8 * 1024 * 1024, signal }
   );
 
   const info = JSON.parse(stdout || '{}');
@@ -334,8 +407,9 @@ export async function probeVideo(videoPath) {
   };
   let hasTimedId3 = Boolean(timedId3Stream);
 
+  const timedTags = parseTimedId3FromTags(timedId3Stream?.tags);
   const sources = [
-    parseTimedId3FromTags(timedId3Stream?.tags),
+    timedTags,
     parseTimedId3FromTags(format.tags),
     parseTimedId3FromTags(videoStream?.tags),
   ];
@@ -345,16 +419,16 @@ export async function probeVideo(videoPath) {
     if (meta.streamOffsetS == null && s.streamOffsetS != null) meta.streamOffsetS = s.streamOffsetS;
   }
 
-  if (timedId3Stream && (!meta.creationTimeIso || meta.ingestR == null)) {
+  if (!lightweight && timedId3Stream && (!timedTags.creationTimeIso || meta.ingestR == null)) {
     const pktMeta = await probeTimedId3Packets(absPath, timedId3Stream.index);
     if (pktMeta) {
-      if (!meta.creationTimeIso && pktMeta.creationTimeIso) meta.creationTimeIso = pktMeta.creationTimeIso;
+      if (!timedTags.creationTimeIso && pktMeta.creationTimeIso) timedTags.creationTimeIso = pktMeta.creationTimeIso;
       if (meta.ingestR == null && pktMeta.ingestR != null) meta.ingestR = pktMeta.ingestR;
       if (meta.streamOffsetS == null && pktMeta.streamOffsetS != null) meta.streamOffsetS = pktMeta.streamOffsetS;
     }
   }
 
-  if (!meta.creationTimeIso && meta.ingestR == null) {
+  if (!lightweight && !timedTags.creationTimeIso && meta.ingestR == null && (timedId3Stream || !meta.creationTimeIso)) {
     const fb = await probeTimedId3Fallback(absPath);
     hasTimedId3 = hasTimedId3 || fb.hasTimedId3;
     if (!meta.creationTimeIso && fb.creationTimeIso) meta.creationTimeIso = fb.creationTimeIso;
@@ -362,14 +436,11 @@ export async function probeVideo(videoPath) {
     if (meta.streamOffsetS == null && fb.streamOffsetS != null) meta.streamOffsetS = fb.streamOffsetS;
   }
 
-  // Prefer creation_time parsed as UTC; fall back to ingest_r epoch seconds
-  let vodStartUtcS = parseIsoUtcSeconds(meta.creationTimeIso);
-  if (vodStartUtcS == null && meta.ingestR != null) {
-    vodStartUtcS = meta.ingestR;
-  }
-
-  const creationTimeIso = meta.creationTimeIso
-    || (vodStartUtcS != null ? new Date(vodStartUtcS * 1000).toISOString() : null);
+  // Container creation_time often records a remux, not the original broadcast.
+  const ingest = meta.ingestR >= 1e9 && meta.ingestR < 1e10 ? meta.ingestR : null;
+  const vodStartUtcS = ingest ?? parseIsoUtcSeconds(timedTags.creationTimeIso);
+  const utcSource = ingest != null ? 'ingest_r' : vodStartUtcS != null ? 'timed_id3' : null;
+  const creationTimeIso = vodStartUtcS != null ? new Date(vodStartUtcS * 1000).toISOString() : meta.creationTimeIso;
 
   const result = {
     path: absPath,
@@ -386,12 +457,15 @@ export async function probeVideo(videoPath) {
     audioSampleRate: Number(audioStream?.sample_rate || 0) || null,
     audioChannels: Number(audioStream?.channels || 0) || null,
     hasTimedId3,
+    hasAudio: Boolean(audioStream),
+    utcSource,
     creationTimeIso,
     vodStartUtcS,
     ingestR: meta.ingestR,
     streamOffsetS: meta.streamOffsetS,
   };
 
+  if (lightweight) return result;
   if (probeVideoCache.size >= MAX_PROBE_CACHE) {
     const oldestKey = probeVideoCache.keys().next().value;
     if (oldestKey !== undefined) probeVideoCache.delete(oldestKey);

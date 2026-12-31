@@ -25,12 +25,7 @@ if (-not $Force -and (Test-Path $ffmpegTarget) -and (Test-Path $ffprobeTarget) -
     exit 0
 }
 
-$urls = @(
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-)
-
-$ytdlpUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+. (Join-Path $PSScriptRoot 'downloads.ps1')
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
@@ -48,7 +43,7 @@ if ($needFfmpeg) {
     try {
         $downloadedFrom = $null
 
-        foreach ($url in $urls) {
+        foreach ($url in $ffmpegUrls) {
             Write-Host "Downloading standalone Windows x64 FFmpeg from:"
             Write-Host "  $url"
             try {
@@ -63,6 +58,7 @@ if ($needFfmpeg) {
                 }
 
                 if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 10MB)) {
+                    Assert-DownloadHash $zipPath $ffmpegSha256
                     $downloadedFrom = $url
                     break
                 } else {
@@ -114,19 +110,24 @@ if ($needFfmpeg) {
 if ($needYtdlp) {
     Write-Host "Downloading optional standalone yt-dlp from:"
     Write-Host "  $ytdlpUrl"
+    $stagedExe = Join-Path $BinDir ("yt-dlp-" + [Guid]::NewGuid().ToString("N") + ".tmp")
     try {
         if ($curlExe) {
-            & $curlExe.Source -fL --retry 3 --retry-delay 2 -o $ytdlpTarget $ytdlpUrl
+            & $curlExe.Source -fL --retry 3 --retry-delay 2 -o $stagedExe $ytdlpUrl
             if ($LASTEXITCODE -ne 0) {
                 throw "curl.exe exited with code $LASTEXITCODE"
             }
         } else {
-            Invoke-WebRequest -Uri $ytdlpUrl -OutFile $ytdlpTarget -UseBasicParsing
+            Invoke-WebRequest -Uri $ytdlpUrl -OutFile $stagedExe -UseBasicParsing
         }
+        Assert-DownloadHash $stagedExe $ytdlpSha256
+        Move-Item -LiteralPath $stagedExe -Destination $ytdlpTarget -Force
         $ytdlpMB = [Math]::Round((Get-Item $ytdlpTarget).Length / 1MB, 2)
         Write-Host "Installed: $ytdlpTarget ($ytdlpMB MB)"
         Write-Host ("yt-dlp version " + (& $ytdlpTarget --version))
     } catch {
         Write-Warning "Optional yt-dlp download failed: $($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $stagedExe -Force -ErrorAction SilentlyContinue
     }
 }

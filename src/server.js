@@ -29,9 +29,12 @@ import {
 import { analyzeVod, switchMatchPlayer } from './auto-detect.js';
 import {
   exportClip,
+  canCopyVideo,
   generateThumbnail,
   generatePreviewClip,
+  computePreviewCacheKey,
   isPreviewCached,
+  pinCacheFile,
   resolveEncoderId,
   normalizeFps,
   normalizeVolume,
@@ -40,6 +43,7 @@ import {
 } from './exporter.js';
 import {
   isTwitchVodUrl,
+  extractTwitchVodId,
   isTwitchClipUrl,
   downloadTwitchClip,
   resolveTwitchVod,
@@ -50,7 +54,8 @@ import {
   setSegmentDiskCacheMaxBytes,
 } from './twitch-vod.js';
 import { getSettings, saveSettings, getPublicSettings } from './settings.js';
-import { detectCapCutInfo, pickUniqueDraftDir, createCapCutDraft, launchCapCut } from './capcut-export.js';
+import { detectCapCutInfoAsync, pickUniqueDraftDir, createCapCutDraft, launchCapCut, refineMarkersToKillFrames, applyMedianShiftToMarkers } from './capcut-export.js';
+import { createPreviewQueue } from './preview-queue.js';
 import { fileURLToPath } from 'node:url';
 
 const __serverFilename = fileURLToPath(import.meta.url);
@@ -62,33 +67,34 @@ const BUILD_ID_TTL_MS = 3000;
 let cachedBuildId = null;
 let cachedBuildIdAt = 0;
 
-function computeSrcBuildId({ force = false } = {}) {
-  if (!force && cachedBuildId && Date.now() - cachedBuildIdAt < BUILD_ID_TTL_MS) {
-    return cachedBuildId;
+let buildIdScan = null;
+async function computeSrcBuildId() {
+  if (cachedBuildId && Date.now() - cachedBuildIdAt < BUILD_ID_TTL_MS) return cachedBuildId;
+  if (!buildIdScan) {
+    buildIdScan = scanBuildId().finally(() => { buildIdScan = null; });
   }
+  return buildIdScan;
+}
+
+async function scanBuildId() {
   const hash = crypto.createHash('sha1');
   try {
-    const entries = fs.readdirSync(SRC_DIR, { withFileTypes: true })
+    const entries = (await fsp.readdir(SRC_DIR, { withFileTypes: true }))
       .filter((e) => e.isFile() && /\.(js|json)$/i.test(e.name))
       .map((e) => e.name)
       .sort();
-    for (const name of entries) {
-      try {
-        const st = fs.statSync(path.join(SRC_DIR, name));
-        hash.update(`${name}:${st.size}:${Math.floor(st.mtimeMs)}\n`);
-      } catch {
-        // skip unreadable file
-      }
-    }
-  } catch {
-    // ignore
+    const stats = await Promise.all(entries.map((name) => fsp.stat(path.join(SRC_DIR, name))));
+    stats.forEach((st, i) => hash.update(`${entries[i]}:${st.size}:${Math.floor(st.mtimeMs)}\n`));
+  } catch (err) {
+    console.warn('Build ID scan failed:', err.code);
+    return cachedBuildId || 'unknown';
   }
   cachedBuildId = hash.digest('hex').slice(0, 12);
   cachedBuildIdAt = Date.now();
   return cachedBuildId;
 }
 
-const BOOT_BUILD_ID = computeSrcBuildId({ force: true });
+const BOOT_BUILD_ID = await computeSrcBuildId();
 
 const PORT = Number(process.env.PORT || 3847);
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -229,6 +235,28 @@ const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.mjs', '.json', '.sv
 const GZIP_MIN_BYTES = 1024;
 const staticGzipCache = new Map(); // fullPath -> { size, mtimeMs, etag, gzipBuf }
 
+// Module-scope LRU cache for visually snapped preview markers (key -> result[])
+const PREVIEW_MARKERS_CACHE_MAX = 100;
+const previewMarkersCache = new Map();
+
+function getCachedPreviewMarkers(cacheKey) {
+  if (!previewMarkersCache.has(cacheKey)) return null;
+  const val = previewMarkersCache.get(cacheKey);
+  previewMarkersCache.delete(cacheKey);
+  previewMarkersCache.set(cacheKey, val);
+  return val;
+}
+
+function setCachedPreviewMarkers(cacheKey, markers) {
+  if (previewMarkersCache.has(cacheKey)) previewMarkersCache.delete(cacheKey);
+  previewMarkersCache.set(cacheKey, markers);
+  while (previewMarkersCache.size > PREVIEW_MARKERS_CACHE_MAX) {
+    const oldest = previewMarkersCache.keys().next().value;
+    if (oldest === undefined) break;
+    previewMarkersCache.delete(oldest);
+  }
+}
+
 function acceptsGzip(req) {
   const ae = req?.headers?.['accept-encoding'];
   return typeof ae === 'string' && /\bgzip\b/i.test(ae);
@@ -327,7 +355,7 @@ async function streamFileWithRange(req, res, filePath, extraHeaders = {}) {
       res.end();
       return;
     }
-    fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 }).pipe(res);
+    pipeFile(res, filePath, { highWaterMark: 1024 * 1024 });
     return;
   }
 
@@ -371,11 +399,14 @@ async function streamFileWithRange(req, res, filePath, extraHeaders = {}) {
     return;
   }
 
-  const stream = fs.createReadStream(filePath, { start, end, highWaterMark: 1024 * 1024 });
-  req.on('close', () => stream.destroy());
-  stream.on('error', () => {
-    try { res.destroy(); } catch {}
-  });
+  pipeFile(res, filePath, { start, end, highWaterMark: 1024 * 1024 });
+}
+
+function pipeFile(res, filePath, options) {
+  if (res.destroyed) return;
+  const stream = fs.createReadStream(filePath, options);
+  res.once('close', () => stream.destroy());
+  stream.on('error', () => res.destroy());
   stream.pipe(res);
 }
 
@@ -510,36 +541,60 @@ async function collectCacheStats() {
   };
 }
 
-// Bounded background prefetch queue (max 2 concurrent) with shared previewInFlight dedup
-const MAX_PREFETCH_CONCURRENCY = 2;
-let activePrefetches = 0;
-const prefetchQueue = [];
-const queuedPrefetchKeys = new Set();
+const requestPreview = createPreviewQueue();
 
-function enqueuePreviewPrefetch(key, taskFn) {
-  if (queuedPrefetchKeys.has(key)) return;
-  queuedPrefetchKeys.add(key);
-  prefetchQueue.push({ key, taskFn });
-  drainPrefetchQueue();
-}
-
-function drainPrefetchQueue() {
-  while (activePrefetches < MAX_PREFETCH_CONCURRENCY && prefetchQueue.length > 0) {
-    const item = prefetchQueue.shift();
-    activePrefetches++;
-    Promise.resolve()
-      .then(() => item.taskFn())
-      .catch(() => {})
-      .finally(() => {
-        activePrefetches--;
-        queuedPrefetchKeys.delete(item.key);
-        drainPrefetchQueue();
-      });
+async function servePreview(req, res, rawTarget, startS, endS, padS, background) {
+  if (res.destroyed) return;
+  if (!rawTarget || ![startS, endS, padS].every(Number.isFinite) || endS <= startS) {
+    sendJson(res, 400, { error: 'Требуются корректные videoPath, start и end' });
+    return;
   }
-}
+  const vodId = extractTwitchVodId(rawTarget);
+  let videoPath;
+  try {
+    videoPath = vodId ? rawTarget : sanitizeVideoPath(rawTarget);
+  } catch (error) {
+    sendJson(res, 400, { error: error.message });
+    return;
+  }
 
-function normalizePrefetchKey(rawTarget, startS, endS, padS) {
-  return `${rawTarget}|${Number(startS).toFixed(2)}|${Number(endS).toFixed(2)}|${Number(padS || 0).toFixed(2)}`;
+  const opts = { videoPath, startS, endS, padS, isRemote: Boolean(vodId), vodId,
+    cacheKeyBase: vodId ? `twitch|${vodId}` : '' };
+  const reader = new AbortController();
+  const disconnect = () => reader.abort();
+  res.once('close', disconnect);
+  try {
+    const keyInfo = await computePreviewCacheKey(opts);
+    if (res.destroyed) return;
+    res.once('close', pinCacheFile(keyInfo.outPath));
+    let preview;
+    if (await isPreviewCached(opts, keyInfo)) {
+      preview = { outputPath: keyInfo.outPath, durationS: keyInfo.durationS };
+      const now = new Date();
+      await fsp.utimes(preview.outputPath, now, now).catch(error => {
+        console.warn('Не удалось обновить время доступа к предпросмотру', error.code);
+      });
+    } else {
+      preview = await requestPreview(keyInfo.key, async signal => {
+        const input = vodId ? (await resolveTwitchVod(rawTarget)).hlsUrl : videoPath;
+        return generatePreviewClip({ ...opts, videoPath: input, signal });
+      }, { background, signal: reader.signal });
+    }
+    if (res.destroyed) return;
+    if (background) {
+      sendJson(res, 200, { ok: true, cached: true });
+    } else {
+      await streamVideoWithRange(req, res, preview.outputPath, {
+        'X-Preview-Duration': String(preview.durationS),
+      });
+    }
+  } catch (error) {
+    if (res.destroyed) return;
+    const status = background || error.code === 'PREVIEW_BUSY' ? 503 : error.code === 'ENOENT' ? 404 : 500;
+    sendJson(res, status, { ok: false, cached: false, error: error.message });
+  } finally {
+    res.off('close', disconnect);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -552,12 +607,12 @@ async function handleApi(req, res, url) {
 
   // GET /api/health
   if (method === 'GET' && pathname === '/api/health') {
-    const [ffmpegVersion, encoderInfo] = await Promise.all([
+    const [ffmpegVersion, encoderInfo, currentBuildId, ok] = await Promise.all([
       getFfmpegVersion(),
       probeEncoders(),
+      computeSrcBuildId(),
+      Promise.all([fsp.access(FFMPEG_PATH), fsp.access(FFPROBE_PATH)]).then(() => true, () => false),
     ]);
-    const ok = fs.existsSync(FFMPEG_PATH) && fs.existsSync(FFPROBE_PATH);
-    const currentBuildId = computeSrcBuildId();
     const pubSettings = getPublicSettings();
     sendJson(res, 200, {
       ok,
@@ -817,6 +872,7 @@ async function handleApi(req, res, url) {
         matchId: body.matchId,
         steamId3: body.steamId3,
         offsetS: body.offsetS,
+        offsetTable: body.offsetTable,
         prePadS: body.prePadS ?? 6,
         postPadS: body.postPadS ?? 3,
         mergeGapS: body.mergeGapS ?? 9,
@@ -830,72 +886,166 @@ async function handleApi(req, res, url) {
     return;
   }
 
-  // POST /api/preview/prefetch (fire-and-forget cache warmup for next/prev clip)
+  // Keep the request open so the client can cancel speculative work.
   if (method === 'POST' && pathname === '/api/preview/prefetch') {
     const body = await readJsonBody(req);
     const rawTarget = String(body.videoPath || (body.vodId ? canonicalTwitchUrl(body.vodId) : '')).trim();
-    const startS = Number(body.start);
-    const endS = Number(body.end);
-    const padS = Number(body.pad || 0);
-
-    if (!rawTarget || !Number.isFinite(startS) || !Number.isFinite(endS) || endS <= startS) {
-      sendJson(res, 400, { error: 'Требуются корректные videoPath, start и end' });
-      return;
-    }
-
-    if (isTwitchVodUrl(rawTarget)) {
-      resolveTwitchVod(rawTarget)
-        .then(async (vod) => {
-          const cached = await isPreviewCached({
-            videoPath: vod.hlsUrl,
-            cacheKeyBase: `twitch|${vod.vodId}`,
-            startS,
-            endS,
-            padS,
-            isRemote: true,
-          });
-          sendJson(res, 202, { ok: true, cached });
-          if (!cached) {
-            const pKey = normalizePrefetchKey(`twitch|${vod.vodId}`, startS, endS, padS);
-            enqueuePreviewPrefetch(pKey, () =>
-              generatePreviewClip({
-                videoPath: vod.hlsUrl,
-                cacheKeyBase: `twitch|${vod.vodId}`,
-                startS,
-                endS,
-                padS,
-                isRemote: true,
-                vodId: vod.vodId,
-              })
-            );
-          }
-        })
-        .catch(() => sendJson(res, 202, { ok: false, cached: false }));
-      return;
-    }
-
-    let safePath;
-    try {
-      safePath = sanitizeVideoPath(rawTarget);
-    } catch (err) {
-      sendJson(res, 400, { error: err.message });
-      return;
-    }
-
-    const cached = await isPreviewCached({ videoPath: safePath, startS, endS, padS, isRemote: false });
-    sendJson(res, 202, { ok: true, cached });
-    if (!cached) {
-      const pKey = normalizePrefetchKey(safePath, startS, endS, padS);
-      enqueuePreviewPrefetch(pKey, () =>
-        generatePreviewClip({ videoPath: safePath, startS, endS, padS, isRemote: false })
-      );
-    }
+    await servePreview(req, res, rawTarget, Number(body.start), Number(body.end), Number(body.pad || 0), true);
     return;
   }
 
+async function runBatchExport({
+  job,
+  clips,
+  renderIndices,
+  exported,
+  rawTarget,
+  targetInput,
+  outputDir,
+  preset,
+  encoderReq,
+  quality,
+  fps,
+  volume,
+  isTwitch,
+  labelPrefix = 'Рендер',
+  maxPercent = 99,
+}) {
+  let ffmpegInput = targetInput;
+  let isMpegTs = false;
+  let sourceFps = 0;
+  let sourceDurationS = 0;
+  let twitchVodId = null;
+
+  if (isTwitch) {
+    emitJobEvent(job, 'progress', {
+      stage: 'export',
+      percent: 1,
+      message: `${labelPrefix}: получение потока Twitch VOD...`,
+    });
+    const vod = await resolveTwitchVod(targetInput);
+    ffmpegInput = vod.hlsUrl;
+    twitchVodId = vod.vodId;
+    isMpegTs = true;
+    sourceFps = vod.fps || 0;
+  } else {
+    const videoProbe = await probeVideo(targetInput);
+    isMpegTs = /mpegts/i.test(videoProbe?.format || '');
+    sourceFps = videoProbe?.fps || 0;
+    sourceDurationS = videoProbe?.durationS || 0;
+  }
+
+  const encoderUsed = renderIndices.every(i => canCopyVideo(
+    preset, sourceFps, fps, Number(clips[i].vodStartS), Number(clips[i].vodEndS), sourceDurationS
+  ))
+    ? 'copy'
+    : await resolveEncoderId(encoderReq);
+
+  await fsp.mkdir(outputDir, { recursive: true });
+  const isGpuEncoder = encoderUsed === 'h264_nvenc' || encoderUsed === 'h264_amf' || encoderUsed === 'h264_qsv';
+  const exportConcurrency = isGpuEncoder && renderIndices.length >= 2 ? 2 : 1;
+  const perClipPct = new Array(clips.length).fill(0);
+  for (let i = 0; i < clips.length; i++) {
+    if (exported[i]) perClipPct[i] = 100;
+  }
+  const failures = new Array(clips.length);
+  let nextPos = 0;
+  let completedCount = clips.length - renderIndices.length;
+  const activeIndices = new Set();
+
+  const emitOverall = (activeIdx) => {
+    if (job.signal.aborted || job.status !== 'running') return;
+    const sumPct = perClipPct.reduce((a, b) => a + b, 0);
+    const overall = Math.min(maxPercent, Math.round(sumPct / clips.length));
+    const activeCount = activeIndices.size;
+    const message = activeCount > 1
+      ? `${labelPrefix}: готово ${completedCount}/${clips.length}, в работе ${activeCount} (${overall}%) — ${encoderUsed}`
+      : `${labelPrefix}: ${Math.min(clips.length, completedCount + 1)}/${clips.length} (${overall}%) — ${encoderUsed}`;
+    emitJobEvent(job, 'progress', {
+      stage: 'export',
+      percent: overall,
+      current: Math.min(clips.length, completedCount + Math.max(1, activeCount)),
+      total: clips.length,
+      clipId: clips[activeIdx]?.id,
+      message,
+    });
+  };
+
+  const runWorker = async () => {
+    while (true) {
+      if (job.signal.aborted || job.status !== 'running') return;
+      const pos = nextPos++;
+      if (pos >= renderIndices.length) return;
+      const i = renderIndices[pos];
+      const clip = clips[i];
+      activeIndices.add(i);
+
+      // Gently warm the next Twitch clip's .ts segment while rendering current clip
+      if (isTwitch && twitchVodId && pos + exportConcurrency < renderIndices.length) {
+        const ahead = clips[renderIndices[pos + exportConcurrency]];
+        const aStart = Math.max(0, Number(ahead.vodStartS) || 0);
+        const aDur = Math.max(1, (Number(ahead.vodEndS) || aStart + 9) - aStart);
+        fetchSegmentForWindow(twitchVodId, aStart, aDur + 0.5, { signal: job.signal })
+          .then((seg) => seg?.cleanup?.())
+          .catch(() => {});
+      }
+
+      emitOverall(i);
+      let resClip;
+      try {
+        resClip = await exportClip({
+          videoPath: ffmpegInput,
+          outputDir,
+          clip,
+          preset,
+          encoder: encoderUsed,
+          quality,
+          fps,
+          volume,
+          sourceFps,
+          sourceDurationS,
+          isMpegTs,
+          isRemote: isTwitch,
+          vodId: twitchVodId,
+          signal: job.signal,
+          onProgress: (clipPct) => {
+            perClipPct[i] = clipPct;
+            emitOverall(i);
+          },
+        });
+      } catch (error) {
+        if (job.signal.aborted || job.status !== 'running') return;
+        failures[i] = { clipId: clip.id, message: error?.message || String(error) };
+        emitJobEvent(job, 'clip_error', failures[i]);
+        continue;
+      } finally {
+        activeIndices.delete(i);
+        perClipPct[i] = 100;
+        completedCount++;
+      }
+
+      if (job.signal.aborted || job.status !== 'running') return;
+      exported[i] = resClip;
+      emitJobEvent(job, 'clip_done', {
+        clipId: resClip.clipId,
+        outputPath: resClip.outputPath,
+        sizeBytes: resClip.sizeBytes,
+        durationS: resClip.durationS,
+        renderMs: resClip.renderMs,
+        url: resClip.url,
+      });
+    }
+  };
+
+  const results = await Promise.allSettled(Array.from({ length: exportConcurrency }, () => runWorker()));
+  const workerError = results.find(result => result.status === 'rejected');
+  if (workerError) throw workerError.reason;
+  return { encoderUsed, failed: failures.filter(Boolean) };
+}
+
   // GET /api/capcut/status
   if (method === 'GET' && pathname === '/api/capcut/status') {
-    const info = detectCapCutInfo();
+    const info = await detectCapCutInfoAsync();
     sendJson(res, 200, {
       available: info.available,
       draftRoot: info.draftRoot,
@@ -933,7 +1083,7 @@ async function handleApi(req, res, url) {
     const fps = normalizeFps(body.fps, 60);
     const volume = normalizeVolume(body.volume, 100);
     const includeMarkers = body.includeMarkers !== false;
-    const capcut = detectCapCutInfo();
+    const capcut = await detectCapCutInfoAsync();
     const fallbackOutDir = body.outputDir && String(body.outputDir).trim()
       ? path.resolve(String(body.outputDir).trim())
       : (rawTarget ? defaultOutputDirForVideo(targetInput) : path.join(os.homedir(), 'Downloads', 'deadlock_capcut_clips'));
@@ -952,27 +1102,16 @@ async function handleApi(req, res, url) {
         const mediaDir = path.join(draftDir, 'media');
         await fsp.mkdir(draftDir, { recursive: true });
 
-        let ffmpegInput = targetInput;
-        let isMpegTs = false;
-        let sourceFps = 0;
-        let twitchVodId = null;
-
         const needsRender = [];
         const exported = new Array(clips.length);
         for (let i = 0; i < clips.length; i++) {
           const c = clips[i];
           const existing = c.exportedPath ? path.resolve(String(c.exportedPath)) : '';
-          let validExisting = false;
+          let st = null;
           if (existing) {
-            try {
-              const st = await fsp.stat(existing);
-              validExisting = st.isFile() && st.size > 0;
-            } catch {
-              validExisting = false;
-            }
+            st = await fsp.stat(existing).catch(() => null);
           }
-          if (validExisting) {
-            const st = await fsp.stat(existing);
+          if (st && st.isFile() && st.size > 0) {
             exported[i] = {
               clipId: c.id,
               outputPath: existing,
@@ -987,122 +1126,43 @@ async function handleApi(req, res, url) {
           }
         }
 
-        let encoderUsed = 'copy';
+        let encoderUsed = 'reused';
         if (needsRender.length > 0) {
           if (!rawTarget) {
             throw new Error('Не указан путь к видео для рендера недостающих клипов');
           }
-          if (isTwitch) {
-            emitJobEvent(job, 'progress', {
-              stage: 'export',
-              percent: 1,
-              message: 'Получение потока Twitch VOD для CapCut...',
-            });
-            const vod = await resolveTwitchVod(targetInput);
-            ffmpegInput = vod.hlsUrl;
-            twitchVodId = vod.vodId;
-            isMpegTs = true;
-            sourceFps = vod.fps || 0;
-          } else {
-            const videoProbe = await probeVideo(targetInput).catch(() => null);
-            isMpegTs = /mpegts/i.test(videoProbe?.format || '');
-            sourceFps = videoProbe?.fps || 0;
-          }
-
-          const needsOriginalReencode = preset === 'original_16_9'
-            && sourceFps > 0
-            && Math.abs(fps - sourceFps) > 1;
-          encoderUsed = preset === 'original_16_9' && !needsOriginalReencode
-            ? 'copy'
-            : await resolveEncoderId(encoderReq);
-
-          await fsp.mkdir(mediaDir, { recursive: true });
-          const isGpuEncoder = encoderUsed === 'h264_nvenc' || encoderUsed === 'h264_amf' || encoderUsed === 'h264_qsv';
-          const exportConcurrency = isGpuEncoder && needsRender.length >= 2 ? 2 : 1;
-          const perClipPct = new Array(clips.length).fill(0);
-          for (let i = 0; i < clips.length; i++) {
-            if (exported[i]) perClipPct[i] = 100;
-          }
-          let nextPos = 0;
-          let completedCount = clips.length - needsRender.length;
-          const activeIndices = new Set();
-
-          const emitOverall = (activeIdx, fallbackMsg = '') => {
-            if (job.signal.aborted || job.status !== 'running') return;
-            const sumPct = perClipPct.reduce((a, b) => a + b, 0);
-            const overall = Math.min(95, Math.round(sumPct / clips.length));
-            const activeCount = activeIndices.size;
-            const message = activeCount > 1
-              ? `Рендер для CapCut: готово ${completedCount}/${clips.length}, в работе ${activeCount} (${overall}%) — ${encoderUsed}`
-              : (fallbackMsg || `Рендер для CapCut ${Math.min(clips.length, completedCount + 1)}/${clips.length} (${overall}%) — ${encoderUsed}`);
-            emitJobEvent(job, 'progress', {
-              stage: 'export',
-              percent: overall,
-              current: Math.min(clips.length, completedCount + Math.max(1, activeCount)),
+          const batchRes = await runBatchExport({
+            job,
+            clips,
+            renderIndices: needsRender,
+            exported,
+            rawTarget,
+            targetInput,
+            outputDir: mediaDir,
+            preset,
+            encoderReq,
+            quality,
+            fps,
+            volume,
+            isTwitch,
+            labelPrefix: 'Рендер для CapCut',
+            maxPercent: 95,
+          });
+          encoderUsed = batchRes.encoderUsed;
+          if (job.signal.aborted || job.status !== 'running') return;
+          if (batchRes.failed.length) {
+            emitJobEvent(job, 'done', {
+              capcutIncomplete: true,
+              exported: exported.filter(Boolean),
+              failed: batchRes.failed,
               total: clips.length,
-              clipId: clips[activeIdx]?.id,
-              message,
+              totalMs: Date.now() - totalStartedAt,
+              outputDir: mediaDir,
+              encoderUsed,
             });
-          };
-
-          const runWorker = async () => {
-            while (true) {
-              if (job.signal.aborted || job.status !== 'running') return;
-              const pos = nextPos++;
-              if (pos >= needsRender.length) return;
-              const i = needsRender[pos];
-              const clip = clips[i];
-              activeIndices.add(i);
-
-              if (isTwitch && twitchVodId && pos + exportConcurrency < needsRender.length) {
-                const ahead = clips[needsRender[pos + exportConcurrency]];
-                const aStart = Math.max(0, Number(ahead.vodStartS) || 0);
-                const aDur = Math.max(1, (Number(ahead.vodEndS) || aStart + 9) - aStart);
-                fetchSegmentForWindow(twitchVodId, aStart, aDur + 0.5, { signal: job.signal })
-                  .then((seg) => seg?.cleanup?.())
-                  .catch(() => {});
-              }
-
-              emitOverall(i);
-              const resClip = await exportClip({
-                videoPath: ffmpegInput,
-                outputDir: mediaDir,
-                clip,
-                preset,
-                encoder: encoderUsed,
-                quality,
-                fps,
-                volume,
-                sourceFps,
-                isMpegTs,
-                isRemote: isTwitch,
-                vodId: twitchVodId,
-                signal: job.signal,
-                onProgress: (clipPct) => {
-                  perClipPct[i] = clipPct;
-                  emitOverall(i);
-                },
-              });
-
-              if (job.signal.aborted || job.status !== 'running') return;
-              activeIndices.delete(i);
-              perClipPct[i] = 100;
-              completedCount++;
-              exported[i] = resClip;
-              emitJobEvent(job, 'clip_done', {
-                clipId: resClip.clipId,
-                outputPath: resClip.outputPath,
-                sizeBytes: resClip.sizeBytes,
-                durationS: resClip.durationS,
-                renderMs: resClip.renderMs,
-                url: resClip.url,
-              });
-            }
-          };
-
-          await Promise.all(Array.from({ length: exportConcurrency }, () => runWorker()));
+            return;
+          }
         } else {
-          encoderUsed = 'reused';
           for (const resClip of exported) {
             emitJobEvent(job, 'clip_done', {
               clipId: resClip.clipId,
@@ -1135,10 +1195,13 @@ async function handleApi(req, res, url) {
           draftRoot: targetDraftRoot,
           draftDir,
           rootMetaPath: capcut.rootMetaPath,
+          sourceWidth: body.sourceWidth,
+          sourceHeight: body.sourceHeight,
           preset,
           fps,
           includeMarkers,
           registerInCapCut: Boolean(capcut.rootMetaPath),
+          signal: job.signal,
         });
 
         let capcutLaunch = { launched: false, alreadyRunning: false, reason: 'skipped' };
@@ -1155,7 +1218,10 @@ async function handleApi(req, res, url) {
           markerCount: draft.markerCount,
           totalDurationS: draft.totalDurationS,
           registeredInCapCut: draft.registeredInCapCut,
+          registrationWarning: draft.registrationWarning,
           capcutLaunch,
+          failed: [],
+          total: clips.length,
           exported: exported.filter(Boolean),
           totalMs,
           encoderUsed,
@@ -1217,125 +1283,33 @@ async function handleApi(req, res, url) {
     (async () => {
       const totalStartedAt = Date.now();
       try {
-        let ffmpegInput = targetInput;
-        let isMpegTs = false;
-        let sourceFps = 0;
-        let twitchVodId = null;
-
-        if (isTwitch) {
-          emitJobEvent(job, 'progress', {
-            stage: 'export',
-            percent: 1,
-            message: 'Получение потока Twitch VOD для экспорта...',
-          });
-          const vod = await resolveTwitchVod(targetInput);
-          ffmpegInput = vod.hlsUrl;
-          twitchVodId = vod.vodId;
-          isMpegTs = true;
-          sourceFps = vod.fps || 0;
-        } else {
-          const videoProbe = await probeVideo(targetInput).catch(() => null);
-          isMpegTs = /mpegts/i.test(videoProbe?.format || '');
-          sourceFps = videoProbe?.fps || 0;
-        }
-
-        const needsOriginalReencode = preset === 'original_16_9'
-          && sourceFps > 0
-          && Math.abs(fps - sourceFps) > 1;
-        const encoderUsed = preset === 'original_16_9' && !needsOriginalReencode
-          ? 'copy'
-          : await resolveEncoderId(encoderReq);
-
-        await fsp.mkdir(outputDir, { recursive: true });
         const exported = new Array(clips.length);
-        const isGpuEncoder = encoderUsed === 'h264_nvenc' || encoderUsed === 'h264_amf' || encoderUsed === 'h264_qsv';
-        const exportConcurrency = isGpuEncoder && clips.length >= 2 ? 2 : 1;
-        const perClipPct = new Array(clips.length).fill(0);
-        let nextClipIdx = 0;
-        let completedCount = 0;
-        const activeIndices = new Set();
-
-        const emitOverallExport = (activeIdx, fallbackMsg = '') => {
-          if (job.signal.aborted || job.status !== 'running') return;
-          const sumPct = perClipPct.reduce((a, b) => a + b, 0);
-          const overall = Math.min(99, Math.round(sumPct / clips.length));
-          const activeCount = activeIndices.size;
-          const message = activeCount > 1
-            ? `Рендер: готово ${completedCount}/${clips.length}, в работе ${activeCount} (${overall}%) — ${encoderUsed}`
-            : (fallbackMsg || `Рендер клипа ${Math.min(clips.length, completedCount + 1)}/${clips.length} (${overall}%) — ${encoderUsed}`);
-          emitJobEvent(job, 'progress', {
-            stage: 'export',
-            percent: overall,
-            current: Math.min(clips.length, completedCount + Math.max(1, activeCount)),
-            total: clips.length,
-            clipId: clips[activeIdx]?.id,
-            message,
-          });
-        };
-
-        const runWorker = async () => {
-          while (true) {
-            if (job.signal.aborted || job.status !== 'running') return;
-            const i = nextClipIdx++;
-            if (i >= clips.length) return;
-            const clip = clips[i];
-            activeIndices.add(i);
-
-            // Gently warm the next Twitch clip's .ts segment while rendering current clip
-            if (isTwitch && twitchVodId && i + exportConcurrency < clips.length) {
-              const ahead = clips[i + exportConcurrency];
-              const aStart = Math.max(0, Number(ahead.vodStartS) || 0);
-              const aDur = Math.max(1, (Number(ahead.vodEndS) || aStart + 9) - aStart);
-              fetchSegmentForWindow(twitchVodId, aStart, aDur + 0.5, { signal: job.signal })
-                .then((seg) => seg?.cleanup?.())
-                .catch(() => {});
-            }
-
-            emitOverallExport(i);
-
-            const resClip = await exportClip({
-              videoPath: ffmpegInput,
-              outputDir,
-              clip,
-              preset,
-              encoder: encoderUsed,
-              quality,
-              fps,
-              volume,
-              sourceFps,
-              isMpegTs,
-              isRemote: isTwitch,
-              vodId: twitchVodId,
-              signal: job.signal,
-              onProgress: (clipPct) => {
-                perClipPct[i] = clipPct;
-                emitOverallExport(i);
-              },
-            });
-
-            if (job.signal.aborted || job.status !== 'running') return;
-            activeIndices.delete(i);
-            perClipPct[i] = 100;
-            completedCount++;
-            exported[i] = resClip;
-            emitJobEvent(job, 'clip_done', {
-              clipId: resClip.clipId,
-              outputPath: resClip.outputPath,
-              sizeBytes: resClip.sizeBytes,
-              durationS: resClip.durationS,
-              renderMs: resClip.renderMs,
-              url: resClip.url,
-            });
-          }
-        };
-
-        await Promise.all(Array.from({ length: exportConcurrency }, () => runWorker()));
+        const renderIndices = clips.map((_, i) => i);
+        const { encoderUsed, failed } = await runBatchExport({
+          job,
+          clips,
+          renderIndices,
+          exported,
+          rawTarget,
+          targetInput,
+          outputDir,
+          preset,
+          encoderReq,
+          quality,
+          fps,
+          volume,
+          isTwitch,
+          labelPrefix: 'Рендер',
+          maxPercent: 99,
+        });
 
         if (job.signal.aborted || job.status !== 'running') return;
         const totalMs = Date.now() - totalStartedAt;
         emitJobEvent(job, 'done', {
           outputDir,
           exported: exported.filter(Boolean),
+          failed,
+          total: clips.length,
           totalMs,
           encoderUsed,
         });
@@ -1464,6 +1438,8 @@ async function handleApi(req, res, url) {
         return;
       }
     }
+    if (res.destroyed) return;
+    res.once('close', pinCacheFile(thumbFile));
     const stat = await fsp.stat(thumbFile);
     res.writeHead(200, {
       'Content-Type': 'image/jpeg',
@@ -1474,7 +1450,120 @@ async function handleApi(req, res, url) {
       res.end();
       return;
     }
-    fs.createReadStream(thumbFile).pipe(res);
+    pipeFile(res, thumbFile);
+    return;
+  }
+
+  // POST /api/preview/markers
+  if (method === 'POST' && pathname === '/api/preview/markers') {
+    const body = await readJsonBody(req);
+    const rawVideoPath = String(body.videoPath || '').trim();
+    const vodIdParam = String(body.vodId || '').trim();
+    const rawTarget = rawVideoPath || (vodIdParam ? canonicalTwitchUrl(vodIdParam) : '');
+    const startS = Number(body.start);
+    const endS = Number(body.end);
+    const padS = Number(body.pad || 0);
+    const rawMarkers = Array.isArray(body.markers) ? body.markers.slice(0, 20) : [];
+
+    if (!rawTarget || !Number.isFinite(startS) || !Number.isFinite(endS) || endS <= startS) {
+      sendJson(res, 400, { error: 'Некорректные параметры videoPath/start/end' });
+      return;
+    }
+
+    const sanitized = rawMarkers
+      .map((m) => ({
+        _relS: Number(m?.relS),
+        title: String(m?.label || '').slice(0, 48),
+      }))
+      .filter((m) => Number.isFinite(m._relS) && m._relS >= 0);
+
+    if (sanitized.length === 0) {
+      sendJson(res, 200, { ok: true, ready: true, cached: true, markers: [] });
+      return;
+    }
+
+    if (body.skipIfCalibrated === true) {
+      sendJson(res, 200, {
+        ok: true,
+        ready: true,
+        cached: true,
+        markers: sanitized.map((m) => ({ relS: Math.round(m._relS * 100) / 100, snapped: true, deltaS: 0 })),
+      });
+      return;
+    }
+
+    let keyInfo;
+    if (isTwitchVodUrl(rawTarget)) {
+      const mId = extractTwitchVodId(rawTarget);
+      if (!mId) {
+        sendJson(res, 400, { error: 'Не удалось определить vodId Twitch' });
+        return;
+      }
+      keyInfo = await computePreviewCacheKey({
+        videoPath: rawTarget,
+        cacheKeyBase: `twitch|${mId}`,
+        startS,
+        endS,
+        padS,
+        isRemote: true,
+      });
+    } else {
+      let safePath;
+      try {
+        safePath = sanitizeVideoPath(rawTarget);
+      } catch (err) {
+        sendJson(res, 400, { error: err.message });
+        return;
+      }
+      keyInfo = await computePreviewCacheKey({
+        videoPath: safePath,
+        startS,
+        endS,
+        padS,
+        isRemote: false,
+      });
+    }
+
+    const release = pinCacheFile(keyInfo.outPath);
+    try {
+      if (!await isPreviewCached(null, keyInfo)) {
+        sendJson(res, 200, {
+          ok: false,
+          ready: false,
+          cached: false,
+          markers: sanitized.map((m) => ({ relS: m._relS, snapped: false, deltaS: 0 })),
+        });
+        return;
+      }
+
+      const markerCacheKey = `${keyInfo.key}|${sanitized.map((m) => m._relS.toFixed(1)).join(',')}`;
+      const cachedMarkers = getCachedPreviewMarkers(markerCacheKey);
+      if (cachedMarkers) {
+        sendJson(res, 200, { ok: true, ready: true, cached: true, markers: cachedMarkers });
+        return;
+      }
+      let refined = await refineMarkersToKillFrames(
+        keyInfo.outPath,
+        sanitized.map((m) => ({ ...m, time_range: { start: Math.round(m._relS * 1_000_000), duration: 0 } })),
+        'original_16_9',
+        keyInfo.durationS
+      );
+      const deltas = refined.filter((m) => m._snapped && Number.isFinite(m._deltaS)).map((m) => m._deltaS);
+      if (deltas.length > 0) {
+        refined = applyMedianShiftToMarkers(refined, deltas, keyInfo.durationS);
+      }
+      const out = refined.map((m, i) => ({
+        relS: Math.round(m._relS * 100) / 100,
+        snapped: Boolean(m._snapped),
+        deltaS: Math.round((m._relS - sanitized[i]._relS) * 100) / 100,
+      }));
+      setCachedPreviewMarkers(markerCacheKey, out);
+      sendJson(res, 200, { ok: true, ready: true, cached: false, markers: out });
+    } catch (err) {
+      sendJson(res, 500, { error: err?.message || 'Ошибка привязки маркеров' });
+    } finally {
+      release();
+    }
     return;
   }
 
@@ -1487,61 +1576,7 @@ async function handleApi(req, res, url) {
     const endS = Number(url.searchParams.get('end'));
     const padS = Number(url.searchParams.get('pad') || 0);
 
-    if (!rawTarget) {
-      sendJson(res, 400, { error: 'Не указан videoPath или vodId' });
-      return;
-    }
-    if (!Number.isFinite(startS) || !Number.isFinite(endS) || endS <= startS) {
-      sendJson(res, 400, { error: 'Некорректный диапазон start/end' });
-      return;
-    }
-
-    let preview;
-    if (isTwitchVodUrl(rawTarget)) {
-      try {
-        const vod = await resolveTwitchVod(rawTarget);
-        preview = await generatePreviewClip({
-          videoPath: vod.hlsUrl,
-          cacheKeyBase: `twitch|${vod.vodId}`,
-          startS,
-          endS,
-          padS,
-          isRemote: true,
-          vodId: vod.vodId,
-        });
-      } catch (err) {
-        sendJson(res, 500, { error: err?.message || 'Ошибка подготовки предпросмотра Twitch' });
-        return;
-      }
-    } else {
-      let safePath;
-      try {
-        safePath = sanitizeVideoPath(rawTarget);
-      } catch (err) {
-        sendJson(res, 400, { error: err.message });
-        return;
-      }
-      try {
-        const videoProbe = await probeVideo(safePath).catch(() => null);
-        const isMpegTs = /mpegts/i.test(videoProbe?.format || '');
-        preview = await generatePreviewClip({
-          videoPath: safePath,
-          startS,
-          endS,
-          padS,
-          isMpegTs,
-          isRemote: false,
-        });
-      } catch (err) {
-        const code = err?.code === 'ENOENT' ? 404 : 500;
-        sendJson(res, code, { error: err?.message || 'Ошибка подготовки предпросмотра' });
-        return;
-      }
-    }
-
-    await streamVideoWithRange(req, res, preview.outputPath, {
-      'X-Preview-Duration': String(preview.durationS),
-    });
+    await servePreview(req, res, rawTarget, startS, endS, padS, false);
     return;
   }
 

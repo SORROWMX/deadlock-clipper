@@ -1,27 +1,43 @@
+import { MARKER_PROFILE, scoreRgbFrame } from './hud-score.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
-import { FFMPEG_PATH, probeVideo, runProcess } from './ffprobe.js';
+import { spawn } from 'node:child_process';
+import { FFMPEG_PATH, runRawStdout, probeVideo, publishMedia, runProcess, readJsonSafe, writeJsonAtomic, createAbortError, throwIfAborted } from './ffprobe.js';
 
 const CAPCUT_VERSION = 360000;
 const CAPCUT_NEW_VERSION = '199.0.0';
 const CAPCUT_APP_ID = 359289;
-const CAPCUT_APP_VERSION = '10.1.0';
+// The schema stays fixed even when a newer editor is installed.
+const COMPATIBLE_APP_VERSION = '10.1.0';
 const MARKER_COLOR = '#00c1cd';
 
 const PLATFORM_INFO = {
   os: 'windows',
   os_version: os.release() || '10.0.26300',
   app_id: CAPCUT_APP_ID,
-  app_version: CAPCUT_APP_VERSION,
+
   app_source: 'cc',
   device_id: crypto.createHash('md5').update(os.hostname() || 'deadlock-clipper').digest('hex'),
   hard_disk_id: '',
   mac_address: '',
 };
+
+async function installedAppVersion(exePath) {
+  if (!exePath) return COMPATIBLE_APP_VERSION;
+  const dir = path.dirname(exePath);
+  const isVersion = (name) => /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(name);
+  if (isVersion(path.basename(dir))) return path.basename(dir);
+  const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const versions = entries.filter((e) => e.isDirectory() && isVersion(e.name))
+    .map((e) => e.name).sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  for (const version of versions) {
+    if (fs.existsSync(path.join(dir, version, 'CapCut.exe'))) return version;
+  }
+  return COMPATIBLE_APP_VERSION;
+}
 
 function makeUuidUpper() {
   return crypto.randomUUID().toUpperCase();
@@ -51,39 +67,27 @@ function sanitizeDraftName(name) {
   return cleaned || `Deadlock_${new Date().toISOString().slice(0, 10)}`;
 }
 
-async function readJsonSafe(filePath, fallback = null) {
-  try {
-    const raw = await fsp.readFile(filePath, 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
-
-async function writeJsonAtomic(filePath, data) {
-  await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fsp.writeFile(tmpPath, JSON.stringify(data), 'utf8');
-  await fsp.rename(tmpPath, filePath);
-}
+// Shared readJsonSafe/writeJsonAtomic imported from ./ffprobe.js
 
 export async function pickUniqueDraftDir(draftRoot, baseName) {
   const safeBase = sanitizeDraftName(baseName);
   await fsp.mkdir(draftRoot, { recursive: true });
-  let candidate = safeBase;
-  let n = 1;
-  while (fs.existsSync(path.join(draftRoot, candidate))) {
-    n++;
-    candidate = `${safeBase}_${n}`;
+  for (let n = 1; ; n++) {
+    const draftName = n === 1 ? safeBase : `${safeBase}_${n}`;
+    const draftDir = path.join(draftRoot, draftName);
+    try {
+      await fsp.mkdir(draftDir);
+      return { draftName, draftDir };
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
   }
-  return {
-    draftName: candidate,
-    draftDir: path.join(draftRoot, candidate),
-  };
 }
 
 let cachedCapCutExe = { path: null, checkedAt: 0 };
-const EXE_CACHE_TTL_MS = 30_000;
+let cachedCapCutInfo = { data: null, checkedAt: 0 };
+let capCutInfoPromise = null;
+const CAPCUT_INFO_TTL_MS = 30_000;
 
 function extractExePathFromRegLine(stdout) {
   const text = String(stdout || '');
@@ -103,72 +107,142 @@ function extractExePathFromRegLine(stdout) {
   return null;
 }
 
-function queryRegValue(key, valueName = null) {
+function getStandardCapCutExeCandidates() {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const candidates = [
+    path.join(localAppData, 'CapCut', 'Apps', 'CapCut.exe'),
+    path.join(localAppData, 'CapCut', 'CapCut.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'CapCut', 'CapCut.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'CapCut', 'CapCut.exe'),
+    path.join(process.env.ProgramW6432 || 'C:\\Program Files', 'CapCut', 'CapCut.exe'),
+  ];
+  for (const letter of ['C', 'D', 'E', 'F', 'G']) {
+    candidates.push(`${letter}:\\CapCut\\CapCut.exe`);
+    candidates.push(`${letter}:\\Programs\\CapCut\\CapCut.exe`);
+  }
+  return candidates;
+}
+
+async function queryRegValueAsync(key, valueName = null) {
   try {
     const args = valueName ? ['query', key, '/v', valueName] : ['query', key, '/ve'];
-    return execFileSync('reg', args, { encoding: 'utf8', timeout: 2500, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const { stdout } = await runProcess('reg', args, { timeoutMs: 2500, maxBuffer: 64 * 1024 });
+    return String(stdout || '');
   } catch {
     return '';
   }
 }
 
-function detectCapCutExePath() {
+async function detectCapCutExePathAsync() {
   if (process.platform !== 'win32') return null;
-  if (Date.now() - cachedCapCutExe.checkedAt < EXE_CACHE_TTL_MS) {
+  if (Date.now() - cachedCapCutExe.checkedAt < CAPCUT_INFO_TTL_MS) {
     if (!cachedCapCutExe.path || fs.existsSync(cachedCapCutExe.path)) {
       return cachedCapCutExe.path;
     }
   }
 
-  let found = null;
-  // 1) Registry: capcut:// protocol handler & CapCut install keys (works on any drive/folder)
-  const regProbes = [
-    ['HKCU\\Software\\Classes\\capcut\\shell\\open\\command', null],
-    ['HKLM\\SOFTWARE\\Classes\\capcut\\shell\\open\\command', null],
-    ['HKCU\\Software\\ByteDance\\CapCut\\Common', 'installDir'],
-    ['HKCU\\Software\\ByteDance\\CapCut', 'installDir'],
-    ['HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CapCut', 'InstallLocation'],
-    ['HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CapCut', 'DisplayIcon'],
-    ['HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CapCut', 'InstallLocation'],
-    ['HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CapCut', 'InstallLocation'],
-  ];
-  for (const [key, val] of regProbes) {
-    const out = queryRegValue(key, val);
-    const exe = extractExePathFromRegLine(out);
-    if (exe) {
-      found = exe;
-      break;
-    }
-  }
+  // 1) Fast standard Windows locations & common drive roots first (avoids spawning reg.exe!)
+  let found = getStandardCapCutExeCandidates().find((p) => fs.existsSync(p)) || null;
 
-  // 2) Standard Windows environment locations & common drive roots (zero hardcoded drive letter)
+  // 2) Fallback: async registry probes (non-blocking) for custom install paths
   if (!found) {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    const candidates = [
-      path.join(localAppData, 'CapCut', 'Apps', 'CapCut.exe'),
-      path.join(localAppData, 'CapCut', 'CapCut.exe'),
-      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'CapCut', 'CapCut.exe'),
-      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'CapCut', 'CapCut.exe'),
-      path.join(process.env.ProgramW6432 || 'C:\\Program Files', 'CapCut', 'CapCut.exe'),
+    const regProbes = [
+      ['HKCU\\Software\\Classes\\capcut\\shell\\open\\command', null],
+      ['HKLM\\SOFTWARE\\Classes\\capcut\\shell\\open\\command', null],
+      ['HKCU\\Software\\ByteDance\\CapCut\\Common', 'installDir'],
+      ['HKCU\\Software\\ByteDance\\CapCut', 'installDir'],
+      ['HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CapCut', 'InstallLocation'],
+      ['HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CapCut', 'DisplayIcon'],
+      ['HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CapCut', 'InstallLocation'],
+      ['HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CapCut', 'InstallLocation'],
     ];
-    for (const letter of ['C', 'D', 'E', 'F', 'G']) {
-      candidates.push(`${letter}:\\CapCut\\CapCut.exe`);
-      candidates.push(`${letter}:\\Programs\\CapCut\\CapCut.exe`);
+    for (const [key, val] of regProbes) {
+      const out = await queryRegValueAsync(key, val);
+      const exe = extractExePathFromRegLine(out);
+      if (exe) {
+        found = exe;
+        break;
+      }
     }
-    found = candidates.find((p) => fs.existsSync(p)) || null;
   }
 
   cachedCapCutExe = { path: found, checkedAt: Date.now() };
   return found;
 }
 
+export async function detectCapCutInfoAsync({ forceRefresh = false } = {}) {
+  if (!forceRefresh && cachedCapCutInfo.data && Date.now() - cachedCapCutInfo.checkedAt < CAPCUT_INFO_TTL_MS) {
+    return { ...cachedCapCutInfo.data };
+  }
+  if (!forceRefresh && capCutInfoPromise) {
+    return capCutInfoPromise;
+  }
+
+  capCutInfoPromise = (async () => {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const defaultDraftRoot = path.join(localAppData, 'CapCut', 'User Data', 'Projects', 'com.lveditor.draft');
+    const rootMetaCandidate = path.join(defaultDraftRoot, 'root_meta_info.json');
+    const globalSettingPath = path.join(localAppData, 'CapCut', 'User Data', 'Config', 'globalSetting');
+
+    const exePath = await detectCapCutExePathAsync();
+
+    let draftRoot = null;
+    try {
+      const content = await fsp.readFile(globalSettingPath, 'utf8');
+      const m = content.match(/^currentCustomDraftPath=(.+)$/m);
+      if (m && m[1]) {
+        const parsed = unescapeIniPath(m[1]);
+        if (parsed) draftRoot = path.resolve(parsed);
+      }
+    } catch {
+      // globalSetting missing or unreadable
+    }
+
+    const rootMetaStat = await fsp.stat(rootMetaCandidate).catch(() => null);
+    const rootMetaPath = rootMetaStat?.isFile() ? rootMetaCandidate : null;
+    let draftCount = 0;
+    if (rootMetaPath) {
+      const meta = await readJsonSafe(rootMetaPath, null);
+      const store = Array.isArray(meta?.all_draft_store) ? meta.all_draft_store : [];
+      draftCount = store.length;
+      if (!draftRoot && store[0]?.draft_root_path) {
+        draftRoot = path.resolve(store[0].draft_root_path);
+      }
+    }
+
+    if (!draftRoot && fs.existsSync(defaultDraftRoot)) {
+      draftRoot = defaultDraftRoot;
+    }
+
+    const data = {
+      available: Boolean((rootMetaPath && draftRoot) || exePath),
+      draftRoot: draftRoot || null,
+      rootMetaPath,
+      exePath,
+      draftCount,
+    };
+    cachedCapCutInfo = { data, checkedAt: Date.now() };
+    return { ...data };
+  })();
+
+  try {
+    return await capCutInfoPromise;
+  } finally {
+    capCutInfoPromise = null;
+  }
+}
+
 export function detectCapCutInfo() {
+  if (cachedCapCutInfo.data && Date.now() - cachedCapCutInfo.checkedAt < CAPCUT_INFO_TTL_MS) {
+    return { ...cachedCapCutInfo.data };
+  }
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const defaultDraftRoot = path.join(localAppData, 'CapCut', 'User Data', 'Projects', 'com.lveditor.draft');
   const rootMetaCandidate = path.join(defaultDraftRoot, 'root_meta_info.json');
   const globalSettingPath = path.join(localAppData, 'CapCut', 'User Data', 'Config', 'globalSetting');
-
-  const exePath = detectCapCutExePath();
+  const exePath = (cachedCapCutExe.path && fs.existsSync(cachedCapCutExe.path))
+    ? cachedCapCutExe.path
+    : (process.platform === 'win32' ? getStandardCapCutExeCandidates().find((p) => fs.existsSync(p)) || null : null);
 
   let draftRoot = null;
   if (fs.existsSync(globalSettingPath)) {
@@ -203,23 +277,35 @@ export function detectCapCutInfo() {
     draftRoot = defaultDraftRoot;
   }
 
-  const available = Boolean((rootMetaPath && draftRoot) || exePath);
-  return {
-    available,
+  const data = {
+    available: Boolean((rootMetaPath && draftRoot) || exePath),
     draftRoot: draftRoot || null,
     rootMetaPath,
     exePath,
     draftCount,
   };
+  cachedCapCutInfo = { data, checkedAt: Date.now() };
+  return { ...data };
 }
 
-export async function isCapCutRunning() {
+export async function isCapCutRunning({ strict = false } = {}) {
   if (process.platform !== 'win32') return false;
   try {
     const res = await runProcess('tasklist', ['/FI', 'IMAGENAME eq CapCut.exe', '/NH'], { timeoutMs: 3000 });
     return /CapCut\.exe/i.test(String(res?.stdout || ''));
   } catch {
-    return false;
+    // tasklist may fail on machines where WMI is unavailable.
+    try {
+      const { stdout } = await runProcess('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        '[System.Diagnostics.Process]::GetProcessesByName("CapCut").Length',
+      ], { timeoutMs: 4000 });
+      if (!/^\d+$/.test(stdout.trim())) throw new Error('Invalid process count');
+      return Number(stdout) > 0;
+    } catch (err) {
+      if (strict) throw err;
+      return false;
+    }
   }
 }
 
@@ -245,13 +331,14 @@ export async function launchCapCut(exePath) {
 }
 
 function buildKillMarkersForClip(clip, durS) {
+  if (clip.matchId === 'clip' || clip.multiLabel === 'CLIP') return [];
   const startS = Number(clip.vodStartS) || 0;
   const maxS = Math.max(0.1, durS - 0.05);
   const labelPrefix = clip.multiLabel && clip.multiLabel !== 'CLIP' ? `${clip.multiLabel} ` : '';
   const items = [];
 
   const pushMarker = (relS, title) => {
-    if (!Number.isFinite(relS)) return;
+    if (!Number.isFinite(relS) || relS < 0 || relS > durS + 0.5) return;
     const clampedS = Math.max(0, Math.min(maxS, relS));
     const startUs = Math.round(clampedS * 1_000_000);
     items.push({
@@ -276,7 +363,7 @@ function buildKillMarkersForClip(clip, durS) {
     for (let i = 0; i < clip.victims.length; i++) {
       const v = clip.victims[i];
       let rel;
-      if (Number.isFinite(Number(v?.vodEventS))) {
+      if (v?.vodEventS != null && Number.isFinite(Number(v.vodEventS))) {
         rel = Number(v.vodEventS) - startS;
       } else if (Number.isFinite(Number(v?.gameTimeS)) && Number.isFinite(baseGameS)) {
         rel = (baseEventS + (Number(v.gameTimeS) - baseGameS)) - startS;
@@ -306,9 +393,10 @@ const SNAP_W = 120;
 const SNAP_H = 68;
 const SNAP_FPS = 10;
 
-function refineMarkersToKillFrames(filePath, markers, preset, durationS) {
+export async function refineMarkersToKillFrames(filePath, markers, preset, durationS, signal = null, sourceAspect = 16 / 9) {
+  throwIfAborted(signal);
   if (!Array.isArray(markers) || markers.length === 0 || !fs.existsSync(FFMPEG_PATH)) {
-    return Promise.resolve(markers);
+    return markers;
   }
   const minNom = Math.min(...markers.map((m) => m._relS));
   const maxNom = Math.max(...markers.map((m) => m._relS));
@@ -316,117 +404,98 @@ function refineMarkersToKillFrames(filePath, markers, preset, durationS) {
   const winEnd = Math.min(durationS, maxNom + 3.4);
   const winDur = Math.max(0.6, winEnd - winStart);
 
-  // Locate the 16:9 gameplay region inside the exported clip
+  // Match the foreground geometry in exporter.js (scale=1080:-2).
+  const fgHeight = Math.max(2, Math.round(540 / sourceAspect) * 2);
   const outerCrop = preset === 'blur_bg'
-    ? 'crop=1080:608:0:656,'
+    ? `crop=iw:${Math.min(1920, fgHeight)}:0:(ih-oh)/2,`
     : preset === 'blur_bg_killfeed'
-      ? 'crop=1080:608:0:680,'
+      ? `crop=iw:${Math.min(1240, fgHeight)}:0:680,`
       : '';
   const vf = `fps=${SNAP_FPS},${outerCrop}crop=iw*0.72:ih*0.58:iw*0.14:ih*0.14,scale=${SNAP_W}:${SNAP_H}:flags=fast_bilinear`;
+  let buf;
+  try {
+    buf = await runRawStdout(FFMPEG_PATH, [
+      '-hide_banner', '-loglevel', 'error', '-ss', winStart.toFixed(2), '-t', winDur.toFixed(2),
+      '-i', filePath, '-vf', vf, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+    ], { timeoutMs: 8000, signal });
+  } catch (err) {
+    if (signal?.aborted || err.code === 'JOB_CANCELLED') throw createAbortError();
+    console.warn('[CapCut] Marker scan failed', err.code || err.signal);
+    return markers;
+  }
+  const totalPx = SNAP_W * SNAP_H;
+  const frameBytes = totalPx * 3;
+  const count = buf.length / frameBytes;
+  if (!Number.isInteger(count) || count < 4) return markers;
+  const frames = [];
+  for (let f = 0; f < count; f++) {
+    const { score, pure } = scoreRgbFrame(buf, f * frameBytes, totalPx, MARKER_PROFILE);
+    frames.push({ t: winStart + f / SNAP_FPS, score, pure });
+  }
+  const sorted = frames.map((x) => x.score).sort((a, b) => a - b);
+  const med = sorted[Math.floor(sorted.length / 2)] || 0;
+  const maxAllowedS = Math.max(0.1, durationS - 0.05);
 
-  return new Promise((resolve) => {
-    const chunks = [];
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
+  return markers.map((m) => {
+    let bestIdx = -1;
+    for (let i = 0; i < frames.length; i++) {
+      const fr = frames[i];
+      if (fr.t < m._relS - 1.0 || fr.t > m._relS + 3.2) continue;
+      if (bestIdx < 0 || fr.score > frames[bestIdx].score) bestIdx = i;
+    }
+    if (bestIdx < 0) return { ...m, _snapped: false };
+    const best = frames[bestIdx];
+    if (best.score - med < 0.003 || best.pure < 10) return { ...m, _snapped: false };
 
-    const proc = spawn(
-      FFMPEG_PATH,
-      ['-hide_banner', '-loglevel', 'error', '-ss', winStart.toFixed(2), '-t', winDur.toFixed(2), '-i', filePath, '-vf', vf, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
-      { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }
-    );
-    const timer = setTimeout(() => {
-      try { proc.kill('SIGKILL'); } catch {}
-      finish(markers);
-    }, 8000);
-
-    proc.stdout.on('data', (chunk) => chunks.push(chunk));
-    proc.on('error', () => {
-      clearTimeout(timer);
-      finish(markers);
-    });
-    proc.on('close', () => {
-      clearTimeout(timer);
-      try {
-        const buf = Buffer.concat(chunks);
-        const frameBytes = SNAP_W * SNAP_H * 3;
-        const count = Math.floor(buf.length / frameBytes);
-        if (count < 4) return finish(markers);
-
-        const totalPx = SNAP_W * SNAP_H;
-        const frames = [];
-        for (let f = 0; f < count; f++) {
-          let pure = 0;
-          let wsum = 0;
-          const off = f * frameBytes;
-          for (let i = 0; i < totalPx; i++) {
-            const idx = off + i * 3;
-            const r = buf[idx];
-            const g = buf[idx + 1];
-            const b = buf[idx + 2];
-            if (r >= 165 && g <= 80 && b <= 72 && (r - g) >= 95 && (r - b) >= 100) {
-              wsum += Math.min(r - g, r - b) / 255;
-              if (r >= 195 && g <= 60 && b <= 55 && (r - g) >= 130 && (r - b) >= 135) pure++;
-            }
-          }
-          frames.push({
-            t: winStart + f / SNAP_FPS,
-            score: (wsum + pure * 2.2) / totalPx,
-            pure,
-          });
-        }
-
-        const sorted = frames.map((x) => x.score).sort((a, b) => a - b);
-        const med = sorted[Math.floor(sorted.length / 2)] || 0;
-        const maxAllowedS = Math.max(0.1, durationS - 0.05);
-
-        const refined = markers.map((m) => {
-          let bestIdx = -1;
-          for (let i = 0; i < frames.length; i++) {
-            const fr = frames[i];
-            if (fr.t < m._relS - 1.0 || fr.t > m._relS + 3.2) continue;
-            if (bestIdx < 0 || fr.score > frames[bestIdx].score) bestIdx = i;
-          }
-          if (bestIdx < 0) return { ...m, _snapped: false };
-          const best = frames[bestIdx];
-          if (best.score - med < 0.003 || best.pure < 10) return { ...m, _snapped: false };
-
-          // Walk backwards from peak to the FIRST frame the red kill circle appears (allow 1 flicker frame)
-          const onsetScore = med + Math.max(0.002, (best.score - med) * 0.22);
-          const onsetPure = Math.max(4, Math.floor(best.pure * 0.22));
-          const minWalkT = Math.max(m._relS - 1.0, best.t - 1.4);
-          let onsetIdx = bestIdx;
-          let misses = 0;
-          for (let i = bestIdx - 1; i >= 0; i--) {
-            const fr = frames[i];
-            if (fr.t < minWalkT) break;
-            if (fr.score >= onsetScore && fr.pure >= onsetPure) {
-              onsetIdx = i;
-              misses = 0;
-            } else if (++misses > 1) {
-              break;
-            }
-          }
-
-          const snappedS = Math.max(0, Math.min(maxAllowedS, Math.round(frames[onsetIdx].t * 100) / 100));
-          const snappedUs = Math.round(snappedS * 1_000_000);
-          return {
-            ...m,
-            time_range: { ...m.time_range, start: snappedUs },
-            _relS: snappedS,
-            _us: snappedUs,
-            _deltaS: snappedS - m._relS,
-            _snapped: true,
-          };
-        });
-        finish(refined);
-      } catch {
-        finish(markers);
+    // Walk backwards from peak to the FIRST frame the red kill circle appears (allow 1 flicker frame)
+    const onsetScore = med + Math.max(0.002, (best.score - med) * 0.22);
+    const onsetPure = Math.max(4, Math.floor(best.pure * 0.22));
+    const minWalkT = Math.max(m._relS - 1.0, best.t - 1.4);
+    let onsetIdx = bestIdx;
+    let misses = 0;
+    for (let i = bestIdx - 1; i >= 0; i--) {
+      const fr = frames[i];
+      if (fr.t < minWalkT) break;
+      if (fr.score >= onsetScore && fr.pure >= onsetPure) {
+        onsetIdx = i;
+        misses = 0;
+      } else if (++misses > 1) {
+        break;
       }
-    });
+    }
+
+    const snappedS = Math.max(0, Math.min(maxAllowedS, Math.round(frames[onsetIdx].t * 100) / 100));
+    const snappedUs = Math.round(snappedS * 1_000_000);
+    return {
+      ...m,
+      time_range: { ...m.time_range, start: snappedUs },
+      _relS: snappedS,
+      _us: snappedUs,
+      _deltaS: snappedS - m._relS,
+      _snapped: true,
+    };
+  });
+}
+
+export function applyMedianShiftToMarkers(markers, deltas, durationS) {
+  if (!Array.isArray(markers) || markers.length === 0 || !Array.isArray(deltas) || deltas.length === 0) {
+    return markers;
+  }
+  const sorted = [...deltas].filter((d) => Number.isFinite(d)).sort((a, b) => a - b);
+  if (sorted.length === 0) return markers;
+  const medDelta = sorted[Math.floor(sorted.length / 2)];
+  const maxAllowedS = Math.max(0.1, (Number(durationS) || 0) - 0.05);
+  return markers.map((m) => {
+    if (m._snapped) return m;
+    const shiftedS = Math.max(0, Math.min(maxAllowedS, Math.round((m._relS + medDelta) * 100) / 100));
+    const shiftedUs = Math.round(shiftedS * 1_000_000);
+    return {
+      ...m,
+      time_range: m.time_range ? { ...m.time_range, start: shiftedUs } : { start: shiftedUs, duration: 0 },
+      _relS: shiftedS,
+      _us: shiftedUs,
+      _deltaS: Math.round((shiftedS - m._relS) * 100) / 100,
+    };
   });
 }
 
@@ -571,6 +640,46 @@ function buildEmptyMaterials() {
   };
 }
 
+// An atomic rename alone cannot protect a read/modify/write sequence.
+// Serialize cooperating clippers and leave the index alone if the editor owns it.
+async function registerDraft(metaPath, entry, signal) {
+  const lockPath = metaPath + '.deadlock-clipper.lock';
+  const lock = await fsp.open(lockPath, 'wx');
+  try {
+    if (await isCapCutRunning({ strict: true })) {
+      return 'CapCut запущен. Проект сохранён в папке, индекс CapCut не изменён.';
+    }
+    const original = await fsp.readFile(metaPath, 'utf8');
+    const meta = JSON.parse(original);
+    if (!Array.isArray(meta?.all_draft_store)) throw new Error('Invalid CapCut index');
+    try {
+      await fsp.copyFile(metaPath, metaPath + '.bak', fs.constants.COPYFILE_EXCL);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    const others = meta.all_draft_store.filter((d) => toForwardSlash(d?.draft_fold_path) !== entry.draft_fold_path);
+    meta.all_draft_store = [entry, ...others];
+    meta.draft_ids = Math.max((Number(meta.draft_ids) || 0) + 1, meta.all_draft_store.length);
+    const tmp = metaPath + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      await fsp.writeFile(tmp, JSON.stringify(meta), { flag: 'wx' });
+      if (await fsp.readFile(metaPath, 'utf8') !== original) {
+        return 'Индекс CapCut изменился. Проект сохранён отдельно, индекс не перезаписан.';
+      }
+      throwIfAborted(signal);
+      await fsp.rename(tmp, metaPath);
+      return null;
+    } finally {
+      await fsp.unlink(tmp).catch((err) => {
+        if (err.code !== 'ENOENT') console.warn('[CapCut] Temporary file cleanup failed', err.code);
+      });
+    }
+  } finally {
+    await lock.close();
+    await fsp.unlink(lockPath);
+  }
+}
+
 export async function createCapCutDraft({
   projectName,
   clips,
@@ -578,16 +687,21 @@ export async function createCapCutDraft({
   draftDir: explicitDraftDir = null,
   rootMetaPath = null,
   preset = 'blur_bg',
+  sourceWidth = null,
+  sourceHeight = null,
   fps = 60,
   includeMarkers = true,
   coverSourcePath = null,
   registerInCapCut = true,
+  signal = null,
 }) {
+  throwIfAborted(signal);
   if (!Array.isArray(clips) || clips.length === 0) {
     throw new Error('Нет клипов для создания проекта CapCut');
   }
 
-  const detected = detectCapCutInfo();
+  const detected = await detectCapCutInfoAsync();
+  const platformInfo = { ...PLATFORM_INFO, app_version: await installedAppVersion(detected.exePath) };
   const effectiveRoot = draftRoot || (explicitDraftDir ? path.dirname(explicitDraftDir) : detected.draftRoot);
   if (!effectiveRoot) {
     throw new Error('Не указана папка для сохранения проекта CapCut');
@@ -614,14 +728,16 @@ export async function createCapCutDraft({
   const nowUs = Date.now() * 1000;
   const safeFps = Math.max(1, Math.min(240, Math.round(Number(fps) || 60)));
 
-  // Probe clips for exact duration/resolution/size
-  const probedEntries = [];
-  let totalMaterialBytes = 0;
-  for (const clip of clips) {
-    const filePath = path.resolve(clip.filePath || clip.outputPath || clip.exportedPath || '');
-    const stat = await fsp.stat(filePath);
-    totalMaterialBytes += stat.size;
-    const probed = await probeVideo(filePath).catch(() => null);
+  const mediaDir = path.join(draftDir, 'media');
+  await fsp.mkdir(mediaDir, { recursive: true });
+  const probeClip = async (clip) => {
+    throwIfAborted(signal);
+    const source = path.resolve(clip.filePath || clip.outputPath || clip.exportedPath || '');
+    const filePath = path.relative(mediaDir, path.dirname(source)) === ''
+      ? source
+      : await publishMedia(source, path.join(mediaDir, path.basename(source)));
+    const probed = await probeVideo(filePath, { lightweight: true, signal });
+    if (!probed.videoCodec) throw new Error(`Нет видеодорожки: ${filePath}`);
     const durationS = probed?.durationS && probed.durationS > 0
       ? probed.durationS
       : Math.max(0.5, Number(clip.durationS) || (Number(clip.vodEndS) - Number(clip.vodStartS)) || 5);
@@ -629,34 +745,60 @@ export async function createCapCutDraft({
     const width = probed?.width || (isVertical ? 1080 : 1920);
     const height = probed?.height || (isVertical ? 1920 : 1080);
     const markers = includeMarkers !== false ? buildKillMarkersForClip(clip, durationS) : [];
-    probedEntries.push({
+    return {
       clip,
       filePath,
       filePathPosix: toForwardSlash(filePath),
       fileName: path.basename(filePath),
-      createTimeSec: Math.floor((stat.birthtimeMs || stat.mtimeMs || Date.now()) / 1000),
-      sizeBytes: stat.size,
+      createTimeSec: Math.floor(probed.mtimeMs / 1000),
+      sizeBytes: probed.sizeBytes,
       durationS,
       durationUs: Math.round(durationS * 1_000_000),
       width,
       height,
       hasAudio: probed?.hasAudio !== false,
       markers,
-    });
-  }
+    };
+  };
+  // Keep the timeline in input order and wait for pending copies on failure.
+  const probedEntries = new Array(clips.length);
+  let nextProbe = 0;
+  let probeError;
+  const probeWorker = async () => {
+    while (!probeError && nextProbe < clips.length) {
+      const index = nextProbe++;
+      try {
+        probedEntries[index] = await probeClip(clips[index]);
+      } catch (err) {
+        probeError ??= err;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, clips.length) }, probeWorker));
+  if (probeError) throw probeError;
+  throwIfAborted(signal);
+  const totalMaterialBytes = probedEntries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
 
-  // Zero-config visual snap: align each CapCut marker to the actual crimson kill-skull frame
-  // If an individual marker misses (e.g. heavy red UI clutter), inherit the match's median visual shift.
+  // Zero-config visual snap: only run for clips that were NOT already onset-calibrated in auto-detect
   if (includeMarkers !== false && probedEntries.length > 0) {
-    await Promise.all(
-      probedEntries.map(async (entry) => {
-        if (entry.markers.length > 0) {
-          entry.markers = await refineMarkersToKillFrames(entry.filePath, entry.markers, preset, entry.durationS);
-        }
-      })
-    );
+    const ratio = Number(sourceWidth) / Number(sourceHeight);
+    const sourceAspect = ratio >= 0.25 && ratio <= 8 ? ratio : 16 / 9;
+    const withMarkers = probedEntries.filter((e) => e.markers.length > 0 && !e.clip?.onsetCalibrated);
+    const SNAP_CONCURRENCY = Math.min(3, withMarkers.length || 1);
+    let nextSnapIdx = 0;
+    const snapWorker = async () => {
+      while (true) {
+        throwIfAborted(signal);
+        const idx = nextSnapIdx++;
+        if (idx >= withMarkers.length) return;
+        const entry = withMarkers[idx];
+        entry.markers = await refineMarkersToKillFrames(entry.filePath, entry.markers, preset, entry.durationS, signal, sourceAspect);
+      }
+    };
+    await Promise.all(Array.from({ length: SNAP_CONCURRENCY }, () => snapWorker()));
+    throwIfAborted(signal);
     const shiftsByMatch = new Map();
-    for (const entry of probedEntries) {
+    for (const entry of withMarkers) {
       const mId = String(entry.clip?.matchId || '');
       for (const m of entry.markers) {
         if (m._snapped && Number.isFinite(m._deltaS)) {
@@ -665,19 +807,11 @@ export async function createCapCutDraft({
         }
       }
     }
-    for (const entry of probedEntries) {
+    for (const entry of withMarkers) {
       const mId = String(entry.clip?.matchId || '');
       const deltas = shiftsByMatch.get(mId);
       if (!deltas || deltas.length === 0) continue;
-      deltas.sort((a, b) => a - b);
-      const medDelta = deltas[Math.floor(deltas.length / 2)];
-      const maxAllowedS = Math.max(0.1, entry.durationS - 0.05);
-      entry.markers = entry.markers.map((m) => {
-        if (m._snapped) return m;
-        const shiftedS = Math.max(0, Math.min(maxAllowedS, Math.round((m._relS + medDelta) * 100) / 100));
-        const shiftedUs = Math.round(shiftedS * 1_000_000);
-        return { ...m, time_range: { ...m.time_range, start: shiftedUs }, _relS: shiftedS, _us: shiftedUs };
-      });
+      entry.markers = applyMedianShiftToMarkers(entry.markers, deltas, entry.durationS);
     }
   }
 
@@ -1063,8 +1197,8 @@ export async function createCapCutDraft({
       effects: [],
     },
     keyframe_graph_list: [],
-    platform: PLATFORM_INFO,
-    last_modified_platform: PLATFORM_INFO,
+    platform: platformInfo,
+    last_modified_platform: platformInfo,
     mutable_config: null,
     cover: null,
     retouch_cover: null,
@@ -1333,15 +1467,19 @@ export async function createCapCutDraft({
   const edlPath = path.join(draftDir, `${draftName}.edl`);
   const edlContent = buildEdlContent(draftName, probedEntries, safeFps);
 
+  // Serialize draft_content.json and attachment_pc_common.json once for root + Timelines/<id>
+  const draftContentJson = JSON.stringify(draftContent);
+  const attachmentJson = JSON.stringify(attachmentPcCommon);
+
   await Promise.all([
-    writeJsonAtomic(path.join(draftDir, 'draft_content.json'), draftContent),
-    writeJsonAtomic(path.join(timelineDir, 'draft_content.json'), draftContent),
+    writeJsonAtomic(path.join(draftDir, 'draft_content.json'), draftContentJson),
+    writeJsonAtomic(path.join(timelineDir, 'draft_content.json'), draftContentJson),
     writeJsonAtomic(path.join(draftDir, 'Timelines', 'project.json'), timelinesProject),
     writeJsonAtomic(path.join(draftDir, 'draft_meta_info.json'), draftMetaInfo),
     writeJsonAtomic(path.join(draftDir, 'draft_virtual_store.json'), draftVirtualStore),
     writeJsonAtomic(path.join(draftDir, 'timeline_layout.json'), timelineLayout),
-    writeJsonAtomic(path.join(draftDir, 'attachment_pc_common.json'), attachmentPcCommon),
-    writeJsonAtomic(path.join(timelineDir, 'attachment_pc_common.json'), attachmentPcCommon),
+    writeJsonAtomic(path.join(draftDir, 'attachment_pc_common.json'), attachmentJson),
+    writeJsonAtomic(path.join(timelineDir, 'attachment_pc_common.json'), attachmentJson),
     fsp.writeFile(path.join(draftDir, 'draft_settings'), draftSettings, 'utf8'),
     fsp.writeFile(edlPath, edlContent, 'utf8'),
   ]);
@@ -1356,60 +1494,56 @@ export async function createCapCutDraft({
     coverSeekS
   );
 
-  // Atomically register draft in CapCut's root_meta_info.json (with one-time .bak backup)
   let registeredInCapCut = false;
-  if (registerInCapCut && effectiveMetaPath && fs.existsSync(effectiveMetaPath)) {
-    const rootMeta = await readJsonSafe(effectiveMetaPath, null);
-    if (rootMeta && Array.isArray(rootMeta.all_draft_store)) {
-      const bakPath = `${effectiveMetaPath}.bak`;
-      if (!fs.existsSync(bakPath)) {
-        await fsp.copyFile(effectiveMetaPath, bakPath).catch(() => {});
-      }
-      const storeEntry = {
-        cloud_draft_cover: false,
-        cloud_draft_sync: false,
-        draft_cloud_last_action_download: false,
-        draft_cloud_purchase_info: '',
-        draft_cloud_template_id: '',
-        draft_cloud_tutorial_info: '',
-        draft_cloud_videocut_purchase_info: '',
-        draft_cover: `${draftFoldPosix}\\draft_cover.jpg`,
-        draft_fold_path: draftFoldPosix,
-        draft_id: draftId,
-        draft_is_ai_shorts: false,
-        draft_is_cloud_temp_draft: false,
-        draft_is_infinite_canvas_draft: false,
-        draft_is_invisible: false,
-        draft_is_pippit_draft: false,
-        draft_is_web_article_video: false,
-        draft_json_file: `${draftFoldPosix}\\draft_content.json`,
-        draft_name: draftName,
-        draft_new_version: '',
-        draft_root_path: draftRootWin,
-        draft_timeline_materials_size: totalMaterialBytes,
-        draft_type: '',
-        draft_web_article_video_enter_from: '',
-        pippit_avatar_url: '',
-        pippit_extra_info: '',
-        pippit_id: '',
-        pippit_user_name: '',
-        streaming_edit_draft_ready: true,
-        tm_draft_cloud_completed: '',
-        tm_draft_cloud_entry_id: -1,
-        tm_draft_cloud_modified: 0,
-        tm_draft_cloud_parent_entry_id: -1,
-        tm_draft_cloud_space_id: -1,
-        tm_draft_cloud_user_id: -1,
-        tm_draft_create: nowUs,
-        tm_draft_modified: nowUs,
-        tm_draft_removed: 0,
-        tm_duration: totalDurationUs,
-      };
-      const filtered = rootMeta.all_draft_store.filter((d) => toForwardSlash(d?.draft_fold_path) !== draftFoldPosix);
-      rootMeta.all_draft_store = [storeEntry, ...filtered];
-      rootMeta.draft_ids = Math.max(Number(rootMeta.draft_ids) || 0, rootMeta.all_draft_store.length) + 1;
-      await writeJsonAtomic(effectiveMetaPath, rootMeta);
-      registeredInCapCut = true;
+  let registrationWarning = null;
+  if (registerInCapCut && effectiveMetaPath) {
+    const storeEntry = {
+      cloud_draft_cover: false,
+      cloud_draft_sync: false,
+      draft_cloud_last_action_download: false,
+      draft_cloud_purchase_info: '',
+      draft_cloud_template_id: '',
+      draft_cloud_tutorial_info: '',
+      draft_cloud_videocut_purchase_info: '',
+      draft_cover: `${draftFoldPosix}\\draft_cover.jpg`,
+      draft_fold_path: draftFoldPosix,
+      draft_id: draftId,
+      draft_is_ai_shorts: false,
+      draft_is_cloud_temp_draft: false,
+      draft_is_infinite_canvas_draft: false,
+      draft_is_invisible: false,
+      draft_is_pippit_draft: false,
+      draft_is_web_article_video: false,
+      draft_json_file: `${draftFoldPosix}\\draft_content.json`,
+      draft_name: draftName,
+      draft_new_version: '',
+      draft_root_path: draftRootWin,
+      draft_timeline_materials_size: totalMaterialBytes,
+      draft_type: '',
+      draft_web_article_video_enter_from: '',
+      pippit_avatar_url: '',
+      pippit_extra_info: '',
+      pippit_id: '',
+      pippit_user_name: '',
+      streaming_edit_draft_ready: true,
+      tm_draft_cloud_completed: '',
+      tm_draft_cloud_entry_id: -1,
+      tm_draft_cloud_modified: 0,
+      tm_draft_cloud_parent_entry_id: -1,
+      tm_draft_cloud_space_id: -1,
+      tm_draft_cloud_user_id: -1,
+      tm_draft_create: nowUs,
+      tm_draft_modified: nowUs,
+      tm_draft_removed: 0,
+      tm_duration: totalDurationUs,
+    };
+    try {
+      registrationWarning = await registerDraft(effectiveMetaPath, storeEntry, signal);
+      registeredInCapCut = !registrationWarning;
+    } catch (err) {
+      throwIfAborted(signal);
+      console.warn('[CapCut] Index registration failed', err.code || err.name);
+      registrationWarning = 'Проект сохранён в папке, но не удалось обновить индекс CapCut.';
     }
   }
 
@@ -1423,5 +1557,6 @@ export async function createCapCutDraft({
     markerCount: probedEntries.reduce((acc, e) => acc + e.markers.length, 0),
     totalDurationS,
     registeredInCapCut,
+    registrationWarning,
   };
 }

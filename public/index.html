@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Deadlock Clipper — Авто-нарезка для TikTok</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -46,150 +47,351 @@
       <button type="button" class="btn btn-secondary btn-sm" id="staleCheckBtn">Проверить снова</button>
     </div>
 
-    <!-- Main Workspace -->
-    <main class="workspace">
-      <!-- Source Panel -->
-      <section class="panel source-panel" aria-label="Источник и поиск киллов">
-        <div class="source-row-primary">
-          <div class="field-group field-grow">
-            <div class="label-row">
-              <label class="field-label" for="videoPathInput">Видео / Источник</label>
-              <span class="source-kind-pill" id="sourceKindPill" hidden>
-                <span class="source-kind-dot" aria-hidden="true"></span>
-                <span id="sourceKindText">ЛОКАЛЬНО</span>
-              </span>
-            </div>
-            <div class="input-with-btn">
-              <input
-                type="text"
-                id="videoPathInput"
-                class="input input-mono"
-                placeholder="Путь к видео, ссылка Twitch VOD или клипа (clips.twitch.tv/…)…"
-                autocomplete="off"
-                spellcheck="false"
-              />
-
-              <div class="recent-wrap" id="recentWrap">
-                <button
-                  type="button"
-                  class="btn btn-secondary"
-                  id="recentBtn"
-                  aria-haspopup="true"
-                  aria-expanded="false"
-                  title="Недавно открытые видео и ссылки"
-                >
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="9" />
-                    <path d="M12 7v5l3 2" />
-                  </svg>
-                  <span>Недавние</span>
-                  <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M6 9l6 6 6-6" />
-                  </svg>
-                </button>
-
-                <div class="recent-popover" id="recentPopover" hidden role="menu" aria-label="Недавние источники">
-                  <div class="recent-popover-head">
-                    <span>Недавние источники</span>
-                    <button type="button" class="recent-clear-btn" id="recentClearBtn">Очистить</button>
-                  </div>
-                  <div class="recent-list" id="recentList"></div>
-                </div>
-              </div>
-
-              <button type="button" class="btn btn-secondary" id="browseBtn">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-                </svg>
-                <span>Выбрать файл</span>
-              </button>
-            </div>
+    <!-- Studio Sidebar Shell -->
+    <div class="studio-shell">
+      <aside class="studio-sidebar" aria-label="Источник и настройки экспорта">
+        <!-- Source Section -->
+        <section class="sb-section" aria-label="Источник">
+          <div class="sb-section-head">
+            <label class="sb-section-title" for="videoPathInput">Источник</label>
+            <span class="source-kind-pill" id="sourceKindPill" hidden>
+              <span class="source-kind-dot" aria-hidden="true"></span>
+              <span id="sourceKindText">ЛОКАЛЬНО</span>
+            </span>
           </div>
 
-          <div class="source-cta-wrap">
-            <button type="button" class="btn btn-primary btn-analyze" id="analyzeBtn">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="11" cy="11" r="7" />
-                <path d="M21 21l-4.35-4.35" />
-                <path d="M11 8v6M8 11h6" />
+          <input
+            type="text"
+            id="videoPathInput"
+            class="input input-mono sb-source-input"
+            placeholder="Путь к видео или ссылка Twitch…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+
+          <div class="sb-btn-pair">
+            <div class="recent-wrap sb-recent-wrap" id="recentWrap">
+              <button
+                type="button"
+                class="btn btn-secondary sb-btn-sm"
+                id="recentBtn"
+                aria-haspopup="true"
+                aria-expanded="false"
+                title="Недавно открытые видео и ссылки"
+              >
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 7v5l3 2" />
+                </svg>
+                <span>Недавние</span>
+                <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+              </button>
+
+              <div class="recent-popover" id="recentPopover" hidden role="menu" aria-label="Недавние источники">
+                <div class="recent-popover-head">
+                  <span>Недавние источники</span>
+                  <button type="button" class="recent-clear-btn" id="recentClearBtn">Очистить</button>
+                </div>
+                <div class="recent-list" id="recentList"></div>
+              </div>
+            </div>
+
+            <button type="button" class="btn btn-secondary sb-btn-sm" id="browseBtn">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
               </svg>
-              <span>Найти киллы</span>
+              <span>Выбрать файл</span>
             </button>
           </div>
-        </div>
 
-        <div class="source-row-streamers">
-          <div class="streamers-group">
-            <span class="streamers-label">Стример</span>
-            <div class="streamer-chips" id="streamerChips" role="radiogroup" aria-label="Выбор стримера">
-              <button type="button" class="streamer-chip is-active" data-account-id="" role="radio" aria-checked="true">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="M21 21l-4.35-4.35" />
-                </svg>
-                <span>Автопоиск</span>
-              </button>
-              <button type="button" class="streamer-chip chip-add" id="addAccountChip" title="Добавить стримера по Steam ID3, ID64 или ссылке на профиль">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
-                <span>Добавить</span>
-              </button>
-            </div>
+          <button type="button" class="btn btn-primary btn-analyze sb-analyze-btn" id="analyzeBtn">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M21 21l-4.35-4.35" />
+              <path d="M11 8v6M8 11h6" />
+            </svg>
+            <span>Найти киллы</span>
+          </button>
+
+          <div class="vod-meta-strip sb-meta-strip" id="vodMetaStrip" hidden></div>
+        </section>
+
+        <!-- Streamer Section -->
+        <section class="sb-section sidebar-section-streamers" aria-label="Стример">
+          <div class="sb-section-head">
+            <span class="sb-section-title">Стример</span>
+            <button
+              type="button"
+              class="btn-advanced-toggle sb-adv-toggle"
+              id="advancedToggleBtn"
+              aria-expanded="false"
+              aria-controls="advancedDrawer"
+            >
+              <span class="advanced-dot" id="advancedDot" hidden></span>
+              <span>Дополнительно</span>
+              <svg class="advanced-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 9l6 6 6-6" />
+              </svg>
+            </button>
           </div>
 
-          <button
-            type="button"
-            class="btn-advanced-toggle"
-            id="advancedToggleBtn"
-            aria-expanded="false"
-            aria-controls="advancedDrawer"
-          >
-            <span class="advanced-dot" id="advancedDot" hidden></span>
-            <span>Дополнительно</span>
-            <svg class="advanced-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M6 9l6 6 6-6" />
-            </svg>
-          </button>
-        </div>
+          <div class="streamer-chips sb-streamer-chips" id="streamerChips" role="radiogroup" aria-label="Выбор стримера">
+            <button type="button" class="streamer-chip is-active" data-account-id="" role="radio" aria-checked="true">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M21 21l-4.35-4.35" />
+              </svg>
+              <span>Автопоиск</span>
+            </button>
+            <button type="button" class="streamer-chip chip-add" id="addAccountChip" title="Добавить стримера по Steam ID3, ID64 или ссылке на профиль">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              <span>Добавить</span>
+            </button>
+          </div>
 
-        <div class="advanced-drawer" id="advancedDrawer" hidden>
-          <div class="advanced-field-match">
-            <label class="field-label" for="matchIdInput">Match ID <span class="label-opt">(если знаете — пропустит запрос истории матчей)</span></label>
-            <div class="match-check-row">
-              <input
-                type="text"
-                id="matchIdInput"
-                class="input input-mono"
-                placeholder="Напр. 161854078"
-                inputmode="numeric"
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <button type="button" class="btn btn-secondary" id="checkMatchCacheBtn">Проверить кэш</button>
+          <div class="advanced-drawer sb-advanced-drawer" id="advancedDrawer" hidden>
+            <div class="field-group">
+              <label class="field-label" for="matchIdInput">Match ID <span class="label-opt">(пропустит историю)</span></label>
+              <div class="match-check-row sb-match-row">
+                <input
+                  type="text"
+                  id="matchIdInput"
+                  class="input input-mono"
+                  placeholder="Напр. 161854078"
+                  inputmode="numeric"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button type="button" class="btn btn-secondary sb-btn-sm" id="checkMatchCacheBtn">Кэш</button>
+              </div>
               <span class="match-cache-pill" id="matchCacheStatus" hidden></span>
             </div>
+
+            <div class="advanced-checks sb-adv-checks">
+              <label class="advanced-checkbox" for="allowSteamToggle">
+                <input type="checkbox" id="allowSteamToggle" />
+                <span class="advanced-check-text">
+                  <span class="advanced-check-title">Разрешить запрос к Steam</span>
+                  <span class="advanced-check-warn">если матча нет в S3, лимит 2/час</span>
+                </span>
+              </label>
+
+              <label class="advanced-checkbox" for="forceRefetchToggle">
+                <input type="checkbox" id="forceRefetchToggle" />
+                <span class="advanced-check-text">
+                  <span class="advanced-check-title">Перепроверить API (force_refetch)</span>
+                  <span class="advanced-check-warn">тратит лимит Steam</span>
+                </span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- TikTok Preset Section (2x2) -->
+        <section class="sb-section" aria-label="Пресет TikTok">
+          <div class="sb-section-head">
+            <span class="sb-section-title">Пресет TikTok</span>
+          </div>
+          <div class="preset-grid sb-preset-grid" id="presetGrid" role="radiogroup" aria-label="Выбор макета клипа">
+            <button type="button" class="preset-card sb-preset-card" data-preset="center_zoom" role="radio" aria-checked="false" title="Кроп по центру на весь экран">
+              <span class="preset-preview" aria-hidden="true">
+                <svg viewBox="0 0 36 54" width="22" height="33">
+                  <rect x="1" y="1" width="34" height="52" rx="4" fill="#181e2b" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
+                  <rect x="3" y="3" width="30" height="48" rx="2.5" fill="#2c3547" />
+                  <line x1="18" y1="16" x2="18" y2="38" stroke="#ff5c39" stroke-width="1.4" stroke-opacity="0.8" />
+                  <line x1="7" y1="27" x2="29" y2="27" stroke="#ff5c39" stroke-width="1.4" stroke-opacity="0.8" />
+                  <circle cx="18" cy="27" r="4.5" fill="none" stroke="#ff5c39" stroke-width="1.6" />
+                </svg>
+              </span>
+              <span class="preset-info">
+                <span class="preset-name">9:16 Центр</span>
+                <span class="preset-desc">Фулл-кроп</span>
+              </span>
+            </button>
+
+            <button type="button" class="preset-card sb-preset-card is-active" data-preset="blur_bg" role="radio" aria-checked="true" title="Чёткий 16:9 и размытый фон сверху/снизу">
+              <span class="preset-preview" aria-hidden="true">
+                <svg viewBox="0 0 36 54" width="22" height="33">
+                  <rect x="1" y="1" width="34" height="52" rx="4" fill="#181e2b" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
+                  <rect x="3" y="3" width="30" height="48" rx="2.5" fill="#202636" />
+                  <rect x="5" y="6" width="26" height="8" rx="1.5" fill="#2b3347" opacity="0.5" />
+                  <rect x="5" y="40" width="26" height="8" rx="1.5" fill="#2b3347" opacity="0.5" />
+                  <rect x="3" y="18.5" width="30" height="17" rx="1" fill="#3a455e" stroke="#e8a838" stroke-opacity="0.7" stroke-width="1.1" />
+                  <circle cx="18" cy="27" r="2.6" fill="none" stroke="#e8a838" stroke-width="1.3" />
+                </svg>
+              </span>
+              <span class="preset-info">
+                <span class="preset-name">9:16 Блюр</span>
+                <span class="preset-desc">16:9 + фон</span>
+              </span>
+            </button>
+
+            <button type="button" class="preset-card sb-preset-card" data-preset="blur_bg_killfeed" role="radio" aria-checked="false" title="Геймплей и крупный киллфид сверху">
+              <span class="preset-preview" aria-hidden="true">
+                <svg viewBox="0 0 36 54" width="22" height="33">
+                  <rect x="1" y="1" width="34" height="52" rx="4" fill="#181e2b" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
+                  <rect x="3" y="3" width="30" height="48" rx="2.5" fill="#202636" />
+                  <rect x="6" y="10" width="24" height="7" rx="1.5" fill="#3a2a24" stroke="#ff5c39" stroke-width="1.2" />
+                  <line x1="9" y1="13.5" x2="21" y2="13.5" stroke="#ff5c39" stroke-width="1.5" stroke-linecap="round" />
+                  <circle cx="25.5" cy="13.5" r="1.4" fill="#e8a838" />
+                  <rect x="3" y="20" width="30" height="17" rx="1" fill="#3a455e" stroke="#ff5c39" stroke-opacity="0.75" stroke-width="1.1" />
+                  <circle cx="18" cy="28.5" r="2.6" fill="none" stroke="#edf1f7" stroke-width="1.2" stroke-opacity="0.85" />
+                </svg>
+              </span>
+              <span class="preset-info">
+                <span class="preset-name">+ Killfeed</span>
+                <span class="preset-desc">Фон + лента</span>
+              </span>
+            </button>
+
+            <button type="button" class="preset-card sb-preset-card" data-preset="original_16_9" role="radio" aria-checked="false" title="Быстрая нарезка 16:9 без кропа">
+              <span class="preset-preview" aria-hidden="true">
+                <svg viewBox="0 0 46 32" width="28" height="20">
+                  <rect x="1" y="1" width="44" height="30" rx="3.5" fill="#181e2b" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
+                  <rect x="3.5" y="3.5" width="39" height="25" rx="1.5" fill="#333e54" />
+                  <circle cx="23" cy="16" r="4" fill="none" stroke="#e8a838" stroke-width="1.4" />
+                  <path d="M9 8h8" stroke="#97a1b5" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
+              </span>
+              <span class="preset-info">
+                <span class="preset-name">16:9</span>
+                <span class="preset-desc">Оригинал</span>
+              </span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Timings Section (merged Tempo + Manual seconds) -->
+        <section class="sb-section sidebar-section-tempo" aria-label="Тайминги">
+          <div class="sb-section-head">
+            <span class="sb-section-title">Тайминги</span>
+          </div>
+          <div class="timing-presets-group sb-tempo-grid" id="timingPresetsGroup" role="group" aria-label="Пресеты темпа и склейки">
+            <button type="button" class="timing-pill sb-tempo-pill" data-pre="4" data-post="2" data-merge="6" title="Динамичный: 4с до килла, 2с после, 6с склейка серии">
+              <span>Динам.</span>
+            </button>
+            <button type="button" class="timing-pill sb-tempo-pill is-active" data-pre="6" data-post="3" data-merge="9" title="Стандарт: 6с до килла, 3с после, 9с склейка серии">
+              <span>Стандарт</span>
+            </button>
+            <button type="button" class="timing-pill sb-tempo-pill" data-pre="8" data-post="5" data-merge="12" title="С запасом: 8с до килла, 5с после, 12с склейка серии">
+              <span>Запас</span>
+            </button>
+          </div>
+          <div class="sidebar-timing-nums">
+            <div class="field-group">
+              <label class="field-label" for="prePadInput" title="Сколько секунд захватить до убийства">До, с</label>
+              <input type="number" id="prePadInput" class="input input-mono input-num" value="6" min="0" max="30" step="0.5" title="Сколько секунд захватить до убийства" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="postPadInput" title="Сколько секунд оставить после убийства">После, с</label>
+              <input type="number" id="postPadInput" class="input input-mono input-num" value="3" min="0" max="30" step="0.5" title="Сколько секунд оставить после убийства" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="mergeGapInput" title="Макс. пауза между киллами для склейки в 2K/3K/4K">Серия, с</label>
+              <input type="number" id="mergeGapInput" class="input input-mono input-num" value="9" min="1" max="30" step="1" title="Макс. пауза между киллами для склейки в 2K/3K/4K" />
+            </div>
+          </div>
+        </section>
+
+        <!-- Output Directory Section -->
+        <section class="sb-section" aria-label="Папка вывода">
+          <div class="sb-section-head">
+            <label class="sb-section-title" for="outputDirInput">Папка вывода</label>
+          </div>
+          <input
+            type="text"
+            id="outputDirInput"
+            class="input input-mono sb-outdir-input"
+            placeholder="Автоподпапка рядом с VOD"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div class="sb-outdir-btns">
+            <button type="button" class="btn btn-secondary sb-btn-sm" id="outputDirBrowseBtn" title="Выбрать папку вывода">Выбрать</button>
+            <button type="button" class="btn btn-secondary btn-icon sb-btn-clear" id="outputDirClearBtn" hidden title="Сбросить на авто (подпапка рядом с VOD)" aria-label="Сбросить папку вывода на авто">×</button>
+            <button type="button" class="btn btn-secondary sb-btn-sm" id="outputDirOpenBtn" title="Открыть папку вывода">Открыть</button>
+          </div>
+        </section>
+
+        <!-- Export Settings Section -->
+        <section class="sb-section sb-section-last" aria-label="Экспорт">
+          <div class="sb-section-head">
+            <span class="sb-section-title">Экспорт</span>
           </div>
 
-          <div class="advanced-checks">
-            <label class="advanced-checkbox" for="allowSteamToggle">
-              <input type="checkbox" id="allowSteamToggle" />
-              <span class="advanced-check-text">
-                <span class="advanced-check-title">Разрешить запрос к Steam</span>
-                <span class="advanced-check-warn">только если матча нет в S3 · лимит 2/час</span>
-              </span>
-            </label>
+          <div class="sb-encode-stack">
+            <div class="field-group">
+              <label class="field-label" for="encoderSelect">Энкодер FFmpeg</label>
+              <select id="encoderSelect" class="select">
+                <option value="auto">Авто (рекомендуется)</option>
+              </select>
+            </div>
 
-            <label class="advanced-checkbox" for="forceRefetchToggle">
-              <input type="checkbox" id="forceRefetchToggle" />
-              <span class="advanced-check-text">
-                <span class="advanced-check-title">Перепроверить API (force_refetch)</span>
-                <span class="advanced-check-warn">тратит лимит Steam</span>
-              </span>
-            </label>
+            <div class="field-group">
+              <span class="field-label">Качество</span>
+              <div class="segmented sb-segmented-full" id="qualityGroup" role="radiogroup" aria-label="Качество кодирования">
+                <button type="button" class="seg-btn" data-value="fast" role="radio" aria-checked="false">Быстро</button>
+                <button type="button" class="seg-btn is-active" data-value="balanced" role="radio" aria-checked="true">Баланс</button>
+                <button type="button" class="seg-btn" data-value="high" role="radio" aria-checked="false">Макс.</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">FPS</span>
+              <div class="fps-combo sb-fps-combo">
+                <div class="segmented sb-fps-seg" id="fpsGroup" role="radiogroup" aria-label="Частота кадров">
+                  <button type="button" class="seg-btn" data-value="30" role="radio" aria-checked="false">30</button>
+                  <button type="button" class="seg-btn is-active" data-value="60" role="radio" aria-checked="true">60</button>
+                  <button type="button" class="seg-btn" data-value="120" role="radio" aria-checked="false">120</button>
+                </div>
+                <input
+                  type="number"
+                  id="fpsCustomInput"
+                  class="input input-mono input-num input-fps-custom"
+                  value="60"
+                  min="1"
+                  max="240"
+                  step="1"
+                  title="Любой FPS от 1 до 240"
+                  aria-label="Свой FPS (1–240)"
+                />
+              </div>
+            </div>
+
+            <div class="field-group">
+              <div class="label-row">
+                <label class="field-label" for="exportVolumeInput">Звук</label>
+                <button type="button" class="volume-readout mono" id="exportVolumeResetBtn" title="Нажмите для сброса на 100%">100%</button>
+              </div>
+              <div class="volume-control-inline">
+                <button type="button" class="btn-vol-icon" id="exportVolumeMuteBtn" title="Выключить / включить звук" aria-label="Выключить / включить звук">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" id="exportVolumeIcon" aria-hidden="true">
+                    <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                  </svg>
+                </button>
+                <input
+                  type="range"
+                  id="exportVolumeInput"
+                  class="slider-mini"
+                  min="0"
+                  max="200"
+                  step="5"
+                  value="100"
+                  aria-label="Громкость экспорта в процентах"
+                />
+              </div>
+            </div>
           </div>
-        </div>
+        </section>
+      </aside>
 
+      <!-- Right Main Workspace -->
+      <main class="studio-workspace">
         <div class="api-banner" id="apiBanner" hidden role="status">
           <div class="api-banner-main">
             <svg class="api-banner-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -212,222 +414,23 @@
           </div>
         </div>
 
-        <div class="vod-meta-strip" id="vodMetaStrip" hidden></div>
-      </section>
-
-      <!-- Settings Bar -->
-      <section class="panel settings-panel" aria-label="Настройки экспорта и таймингов">
-        <div class="settings-presets-block">
-          <div class="block-label">Пресет TikTok</div>
-          <div class="preset-grid" id="presetGrid" role="radiogroup" aria-label="Выбор макета клипа">
-            <!-- Center Zoom -->
-            <button type="button" class="preset-card" data-preset="center_zoom" role="radio" aria-checked="false">
-              <span class="preset-preview" aria-hidden="true">
-                <svg viewBox="0 0 36 54" width="28" height="42">
-                  <rect x="1" y="1" width="34" height="52" rx="4" fill="#181e2b" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
-                  <rect x="3" y="3" width="30" height="48" rx="2.5" fill="#2c3547" />
-                  <line x1="18" y1="16" x2="18" y2="38" stroke="#ff5c39" stroke-width="1.2" stroke-opacity="0.7" />
-                  <line x1="7" y1="27" x2="29" y2="27" stroke="#ff5c39" stroke-width="1.2" stroke-opacity="0.7" />
-                  <circle cx="18" cy="27" r="4.5" fill="none" stroke="#ff5c39" stroke-width="1.5" />
-                </svg>
-              </span>
-              <span class="preset-info">
-                <span class="preset-name">9:16 Центр (фулл)</span>
-                <span class="preset-desc">Кроп по центру на весь экран</span>
-              </span>
-            </button>
-
-            <!-- Blur BG -->
-            <button type="button" class="preset-card is-active" data-preset="blur_bg" role="radio" aria-checked="true">
-              <span class="preset-preview" aria-hidden="true">
-                <svg viewBox="0 0 36 54" width="28" height="42">
-                  <rect x="1" y="1" width="34" height="52" rx="4" fill="#181e2b" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
-                  <rect x="3" y="3" width="30" height="48" rx="2.5" fill="#202636" />
-                  <rect x="5" y="6" width="26" height="8" rx="1.5" fill="#2b3347" opacity="0.5" />
-                  <rect x="5" y="40" width="26" height="8" rx="1.5" fill="#2b3347" opacity="0.5" />
-                  <rect x="3" y="18.5" width="30" height="17" rx="1" fill="#3a455e" stroke="#e8a838" stroke-opacity="0.65" stroke-width="1" />
-                  <circle cx="18" cy="27" r="2.6" fill="none" stroke="#e8a838" stroke-width="1.2" />
-                </svg>
-              </span>
-              <span class="preset-info">
-                <span class="preset-name">9:16 Размытый фон</span>
-                <span class="preset-desc">Чёткий 16:9 + блюр сверху/снизу</span>
-              </span>
-            </button>
-
-            <!-- Blur BG + Killfeed -->
-            <button type="button" class="preset-card" data-preset="blur_bg_killfeed" role="radio" aria-checked="false">
-              <span class="preset-preview" aria-hidden="true">
-                <svg viewBox="0 0 36 54" width="28" height="42">
-                  <rect x="1" y="1" width="34" height="52" rx="4" fill="#181e2b" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
-                  <rect x="3" y="3" width="30" height="48" rx="2.5" fill="#202636" />
-                  <rect x="6" y="10" width="24" height="7" rx="1.5" fill="#3a2a24" stroke="#ff5c39" stroke-width="1.1" />
-                  <line x1="9" y1="13.5" x2="21" y2="13.5" stroke="#ff5c39" stroke-width="1.5" stroke-linecap="round" />
-                  <circle cx="25.5" cy="13.5" r="1.4" fill="#e8a838" />
-                  <rect x="3" y="20" width="30" height="17" rx="1" fill="#3a455e" stroke="#ff5c39" stroke-opacity="0.7" stroke-width="1" />
-                  <circle cx="18" cy="28.5" r="2.6" fill="none" stroke="#edf1f7" stroke-width="1.2" stroke-opacity="0.8" />
-                  <rect x="5" y="41" width="26" height="7" rx="1.5" fill="#2b3347" opacity="0.45" />
-                </svg>
-              </span>
-              <span class="preset-info">
-                <span class="preset-name">9:16 Фон + Killfeed</span>
-                <span class="preset-desc">Геймплей и крупный киллфид</span>
-              </span>
-            </button>
-
-            <!-- Original 16:9 -->
-            <button type="button" class="preset-card" data-preset="original_16_9" role="radio" aria-checked="false">
-              <span class="preset-preview" aria-hidden="true">
-                <svg viewBox="0 0 46 32" width="36" height="25">
-                  <rect x="1" y="1" width="44" height="30" rx="3.5" fill="#181e2b" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
-                  <rect x="3.5" y="3.5" width="39" height="25" rx="1.5" fill="#333e54" />
-                  <circle cx="23" cy="16" r="4" fill="none" stroke="#e8a838" stroke-width="1.3" />
-                  <path d="M9 8h8" stroke="#97a1b5" stroke-width="1.4" stroke-linecap="round" />
-                </svg>
-              </span>
-              <span class="preset-info">
-                <span class="preset-name">16:9 Оригинал</span>
-                <span class="preset-desc">Быстрая нарезка без кропа</span>
-              </span>
-            </button>
-          </div>
-        </div>
-
-        <div class="settings-row settings-row-encode">
-          <div class="field-group ctrl-encoder">
-            <label class="field-label" for="encoderSelect">Энкодер FFmpeg</label>
-            <select id="encoderSelect" class="select">
-              <option value="auto">Авто (рекомендуется)</option>
-            </select>
-          </div>
-
-          <div class="field-group ctrl-quality">
-            <span class="field-label">Качество</span>
-            <div class="segmented" id="qualityGroup" role="radiogroup" aria-label="Качество кодирования">
-              <button type="button" class="seg-btn" data-value="fast" role="radio" aria-checked="false">Быстро</button>
-              <button type="button" class="seg-btn is-active" data-value="balanced" role="radio" aria-checked="true">Баланс</button>
-              <button type="button" class="seg-btn" data-value="high" role="radio" aria-checked="false">Максимум</button>
+        <!-- Live Progress Panel -->
+        <section class="panel progress-panel" id="progressPanel" hidden aria-live="polite">
+          <div class="progress-head">
+            <div class="progress-stage-wrap">
+              <span class="progress-stage-badge" id="progressStageBadge">Анализ</span>
+              <span class="progress-message" id="progressMessage">Подготовка…</span>
+            </div>
+            <div class="progress-stats">
+              <span class="progress-count" id="progressCount" hidden></span>
+              <span class="progress-percent" id="progressPercent">0%</span>
+              <button type="button" class="btn btn-cancel-job" id="cancelJobBtn" hidden>Отменить</button>
             </div>
           </div>
-
-          <div class="field-group ctrl-fps">
-            <span class="field-label">FPS</span>
-            <div class="fps-combo">
-              <div class="segmented" id="fpsGroup" role="radiogroup" aria-label="Частота кадров">
-                <button type="button" class="seg-btn" data-value="30" role="radio" aria-checked="false">30</button>
-                <button type="button" class="seg-btn is-active" data-value="60" role="radio" aria-checked="true">60</button>
-                <button type="button" class="seg-btn" data-value="120" role="radio" aria-checked="false">120</button>
-              </div>
-              <input
-                type="number"
-                id="fpsCustomInput"
-                class="input input-mono input-num input-fps-custom"
-                value="60"
-                min="1"
-                max="240"
-                step="1"
-                title="Любой FPS от 1 до 240"
-                aria-label="Свой FPS (1–240)"
-              />
-            </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBar">
+            <div class="progress-fill" id="progressFill" style="width: 0%"></div>
           </div>
-
-          <div class="field-group ctrl-volume">
-            <div class="label-row">
-              <label class="field-label" for="exportVolumeInput">Звук</label>
-              <button type="button" class="volume-readout mono" id="exportVolumeResetBtn" title="Нажмите для сброса на 100%">100%</button>
-            </div>
-            <div class="volume-control-inline">
-              <button type="button" class="btn-vol-icon" id="exportVolumeMuteBtn" title="Выключить / включить звук" aria-label="Выключить / включить звук">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" id="exportVolumeIcon" aria-hidden="true">
-                  <path d="M11 5L6 9H2v6h4l5 4V5z" />
-                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                </svg>
-              </button>
-              <input
-                type="range"
-                id="exportVolumeInput"
-                class="slider-mini"
-                min="0"
-                max="200"
-                step="5"
-                value="100"
-                aria-label="Громкость экспорта в процентах"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div class="settings-row settings-row-timing">
-          <div class="field-group ctrl-num">
-            <label class="field-label" for="prePadInput" title="Сколько секунд захватить до убийства">До килла, с</label>
-            <input type="number" id="prePadInput" class="input input-mono input-num" value="6" min="0" max="30" step="0.5" title="Сколько секунд захватить до убийства" />
-          </div>
-
-          <div class="field-group ctrl-num">
-            <label class="field-label" for="postPadInput" title="Сколько секунд оставить после убийства">После килла, с</label>
-            <input type="number" id="postPadInput" class="input input-mono input-num" value="3" min="0" max="30" step="0.5" title="Сколько секунд оставить после убийства" />
-          </div>
-
-          <div class="field-group ctrl-num">
-            <label class="field-label" for="mergeGapInput" title="Макс. пауза между киллами для склейки в 2K/3K/4K">Серия киллов, с</label>
-            <input type="number" id="mergeGapInput" class="input input-mono input-num" value="9" min="1" max="30" step="1" title="Макс. пауза между киллами для склейки в 2K/3K/4K" />
-          </div>
-
-          <div class="field-group ctrl-outdir">
-            <label class="field-label" for="outputDirInput">Папка вывода</label>
-            <div class="output-dir-group">
-              <input
-                type="text"
-                id="outputDirInput"
-                class="input input-mono"
-                placeholder="Автоподпапка рядом с VOD"
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <button type="button" class="btn btn-secondary" id="outputDirBrowseBtn" title="Выбрать папку вывода">Выбрать</button>
-              <button type="button" class="btn btn-secondary btn-icon" id="outputDirClearBtn" hidden title="Сбросить на авто (подпапка рядом с VOD)" aria-label="Сбросить папку вывода на авто">×</button>
-              <button type="button" class="btn btn-secondary" id="outputDirOpenBtn" title="Открыть папку вывода">Открыть</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="timing-presets-row">
-          <div class="timing-presets-group" id="timingPresetsGroup" role="group" aria-label="Пресеты темпа и склейки">
-            <span class="timing-presets-label">Темп</span>
-            <button type="button" class="timing-pill" data-pre="4" data-post="2" data-merge="6" title="4с до килла · 2с после · 6с склейка серии">
-              <span>Динамичный</span>
-              <span class="timing-pill-nums mono">4 / 2 / 6</span>
-            </button>
-            <button type="button" class="timing-pill is-active" data-pre="6" data-post="3" data-merge="9" title="6с до килла · 3с после · 9с склейка серии">
-              <span>Стандарт</span>
-              <span class="timing-pill-nums mono">6 / 3 / 9</span>
-            </button>
-            <button type="button" class="timing-pill" data-pre="8" data-post="5" data-merge="12" title="8с до килла · 5с после · 12с склейка серии">
-              <span>С запасом</span>
-              <span class="timing-pill-nums mono">8 / 5 / 12</span>
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Live Progress Panel -->
-      <section class="panel progress-panel" id="progressPanel" hidden aria-live="polite">
-        <div class="progress-head">
-          <div class="progress-stage-wrap">
-            <span class="progress-stage-badge" id="progressStageBadge">Анализ</span>
-            <span class="progress-message" id="progressMessage">Подготовка…</span>
-          </div>
-          <div class="progress-stats">
-            <span class="progress-count" id="progressCount" hidden></span>
-            <span class="progress-percent" id="progressPercent">0%</span>
-            <button type="button" class="btn btn-cancel-job" id="cancelJobBtn" hidden>Отменить</button>
-          </div>
-        </div>
-        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBar">
-          <div class="progress-fill" id="progressFill" style="width: 0%"></div>
-        </div>
-      </section>
+        </section>
 
       <!-- Matches Tabs & Toolbar -->
       <section class="matches-section" aria-label="Матчи и действия над клипами">
@@ -444,20 +447,67 @@
               <button type="button" class="seg-btn is-active" data-value="time" role="radio" aria-checked="true">По времени</button>
               <button type="button" class="seg-btn" data-value="score" role="radio" aria-checked="false">По крутизне</button>
             </div>
-            <button type="button" class="btn btn-toolbar" id="selectTop5Btn" disabled title="Выбрать 5 лучших клипов по оценке">Топ-5</button>
-            <button type="button" class="btn btn-toolbar" id="selectAllBtn" disabled>Выбрать все</button>
-            <button type="button" class="btn btn-toolbar" id="deselectAllBtn" disabled>Снять все</button>
-            <button type="button" class="btn btn-toolbar" id="selectMultiBtn" disabled>Только серии 2K+</button>
-            <button type="button" class="btn btn-toolbar" id="recalcTimingsBtn" disabled>
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <button type="button" class="btn-ghost-tool" id="recalcTimingsBtn" disabled title="Пересчитать границы всех клипов по текущим отступам">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 12a9 9 0 1 1-2.64-6.36" />
                 <path d="M21 3v6h-6" />
               </svg>
-              <span>Пересчитать тайминги</span>
+              <span>Пересчитать</span>
             </button>
-            <button type="button" class="btn btn-toolbar btn-toolbar-reset" id="resetSessionBtn" hidden title="Очистить найденные клипы и сохранённую сессию">
+            <button type="button" class="btn-ghost-tool btn-ghost-danger" id="resetSessionBtn" hidden title="Очистить найденные клипы и сохранённую сессию">
               <span>Сбросить</span>
             </button>
+          </div>
+        </div>
+
+        <div class="clips-filter-bar" id="clipsFilterBar" hidden>
+          <div class="filter-group">
+            <span class="filter-group-label">Баллы</span>
+            <div class="segmented segmented-filter" id="filterChips" role="radiogroup" aria-label="Фильтр по баллам">
+              <button type="button" class="seg-btn is-active" data-filter="all" role="radio" aria-checked="true">
+                <span>Все</span>
+                <span class="filter-count" data-filter-count="all">0</span>
+              </button>
+              <button type="button" class="seg-btn" data-filter="top" role="radio" aria-checked="false" title="Только топ (50 баллов и выше)">
+                <span>50+</span>
+                <span class="filter-count" data-filter-count="top">0</span>
+              </button>
+              <button type="button" class="seg-btn" data-filter="good" role="radio" aria-checked="false" title="Хорошие и топ (36 баллов и выше)">
+                <span>36+</span>
+                <span class="filter-count" data-filter-count="good">0</span>
+              </button>
+            </div>
+            <div class="filter-toggles">
+              <button type="button" class="toggle-chip" id="onlyMultiToggle" aria-pressed="false" title="Показать только серии 2 и более убийств">
+                <svg class="toggle-chip-check" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 13l4 4L19 7" />
+                </svg>
+                <span>Серии 2K+</span>
+                <span class="filter-count" id="onlyMultiCount">0</span>
+              </button>
+              <button type="button" class="toggle-chip" id="hideTradesToggle" aria-pressed="false" title="Скрыть клипы с тегом Размен">
+                <svg class="toggle-chip-check" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 13l4 4L19 7" />
+                </svg>
+                <span>Без разменов</span>
+              </button>
+              <button type="button" class="toggle-chip" id="onlySelectedToggle" aria-pressed="false" title="Показать только отмеченные галочкой клипы">
+                <svg class="toggle-chip-check" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 13l4 4L19 7" />
+                </svg>
+                <span>Выбранные</span>
+                <span class="filter-count" id="onlySelectedCount">0</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="filter-bar-divider" aria-hidden="true"></div>
+
+          <div class="filter-group filter-group-actions" title="Shift+клик по чекбоксу выделяет диапазон">
+            <span class="filter-group-label">Выбрать</span>
+            <button type="button" class="btn-flat btn-flat-accent" id="selectTop5Btn" disabled title="Выбрать 5 лучших видимых клипов по оценке">Топ-5</button>
+            <button type="button" class="btn-flat" id="selectAllBtn" disabled title="Выделить все показанные клипы">Видимые</button>
+            <button type="button" class="btn-flat" id="deselectAllBtn" disabled title="Снять выбор со всех показанных клипов">Снять</button>
           </div>
         </div>
       </section>
@@ -472,36 +522,40 @@
             </svg>
           </div>
           <h2 class="empty-title" id="emptyTitle">Клипы ещё не найдены</h2>
-          <p class="empty-desc" id="emptyDesc">
-            Выберите запись стрима выше, при необходимости укажите Steam ID3 или Match ID, и нажмите «Найти киллы».
-          </p>
+          <div class="empty-desc" id="emptyDesc">
+            Выберите запись стрима слева и нажмите «Найти киллы».
+          </div>
+          <button type="button" class="btn btn-secondary empty-reset-btn" id="emptyResetFilterBtn" hidden>Сбросить фильтр</button>
         </div>
 
         <div class="clips-grid" id="clipsGrid" hidden></div>
       </section>
-    </main>
+      </main>
+    </div>
 
     <!-- Sticky Bottom Export Bar -->
     <footer class="export-bar" id="exportBar">
       <div class="export-summary">
-        <div class="export-stat">
-          <span class="export-stat-label">Выбрано</span>
-          <strong class="export-stat-value" id="selectedCountLabel">0</strong>
+        <div class="export-summary-top">
+          <div class="export-stat">
+            <span class="export-stat-label">Выбрано</span>
+            <strong class="export-stat-value" id="selectedCountLabel">0</strong>
+          </div>
+          <span class="export-stat-label">клипов</span>
         </div>
-        <div class="export-divider" aria-hidden="true"></div>
-        <div class="export-stat">
-          <span class="export-stat-label">Длительность</span>
-          <strong class="export-stat-value mono" id="totalDurationLabel">00:00</strong>
-        </div>
-        <div class="export-divider hide-sm" aria-hidden="true"></div>
-        <div class="export-chips hide-sm">
-          <span class="summary-chip" id="summaryPresetChip">9:16 Фон + Killfeed</span>
-          <span class="summary-chip" id="summaryEncoderChip">Авто</span>
-          <span class="summary-chip" id="summaryQualityChip">Баланс · 60 FPS</span>
+        <div class="export-summary-sub">
+          <strong class="mono" id="totalDurationLabel">00:00</strong>
+          <div class="export-divider hide-sm" aria-hidden="true"></div>
+          <div class="export-chips hide-sm">
+            <span class="summary-chip" id="summaryPresetChip">9:16 Размытый фон</span>
+            <span class="summary-chip" id="summaryEncoderChip">Авто</span>
+            <span class="summary-chip" id="summaryQualityChip">Баланс 60 FPS</span>
+          </div>
         </div>
       </div>
 
       <div class="export-actions">
+        <button type="button" class="btn-flat btn-flat-danger" id="retryErrorsBtn" hidden title="Повторить экспорт всех клипов с ошибками в MP4">Повторить ошибки (0)</button>
         <button type="button" class="btn btn-secondary" id="openFolderBtn" disabled>
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
@@ -579,7 +633,15 @@
         <div class="preview-title-wrap">
           <h2 class="modal-title" id="previewModalTitle">Предпросмотр клипа</h2>
           <span class="score-pill" id="previewScoreBadge" hidden></span>
-          <span class="preview-counter mono" id="previewCounter" hidden>1 / 1</span>
+          <div class="preview-nav-pill" id="previewNavPill" hidden>
+            <button type="button" class="preview-nav-btn" id="previewPrevBtn" title="Предыдущий клип (←)" aria-label="Предыдущий клип">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6" /></svg>
+            </button>
+            <span class="preview-counter mono" id="previewCounter">1 / 1</span>
+            <button type="button" class="preview-nav-btn" id="previewNextBtn" title="Следующий клип (→)" aria-label="Следующий клип">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6" /></svg>
+            </button>
+          </div>
           <span class="preview-subtitle mono" id="previewSubtitle"></span>
         </div>
 
@@ -607,15 +669,21 @@
       </div>
 
       <div class="preview-stage" id="previewStage">
+        <img class="preview-poster-bg" id="previewPosterBg" alt="" hidden aria-hidden="true" />
         <div class="preview-video-frame" id="previewVideoFrame">
           <video id="previewVideo" preload="auto" playsinline></video>
           <div class="preview-guide-overlay" id="previewGuideOverlay" hidden aria-hidden="true">
-            <div class="preview-guide-window"></div>
+            <div class="preview-guide-window">
+              <span class="guide-corner tl"></span>
+              <span class="guide-corner tr"></span>
+              <span class="guide-corner bl"></span>
+              <span class="guide-corner br"></span>
+            </div>
           </div>
         </div>
         <div class="preview-loading-overlay" id="previewLoadingOverlay" hidden>
           <span class="spinner"></span>
-          <span id="previewLoadingText">Подготовка превью…</span>
+          <span class="preview-loading-text" id="previewLoadingText">Подготовка превью…</span>
         </div>
         <div class="preview-error-overlay" id="previewErrorOverlay" hidden>
           <span class="preview-error-text" id="previewErrorText">Не удалось загрузить видео</span>
@@ -647,11 +715,18 @@
           <span>Повтор</span>
         </button>
 
-        <div class="scrubber-wrap">
+        <div class="scrubber-wrap" id="previewScrubberWrap">
+          <div class="scrubber-markers" id="previewScrubberMarkers" aria-hidden="false"></div>
           <input type="range" class="scrubber" id="previewScrubber" min="0" max="1000" value="0" aria-label="Позиция фрагмента" />
         </div>
 
         <span class="preview-time mono" id="previewTimeLabel">0.0 / 0.0с</span>
+
+        <div class="preview-speed-group" id="previewSpeedGroup" role="radiogroup" aria-label="Скорость воспроизведения">
+          <button type="button" class="preview-speed-btn" data-speed="0.5" role="radio" aria-checked="false">0.5×</button>
+          <button type="button" class="preview-speed-btn is-active" data-speed="1" role="radio" aria-checked="true">1×</button>
+          <button type="button" class="preview-speed-btn" data-speed="1.5" role="radio" aria-checked="false">1.5×</button>
+        </div>
 
         <div class="preview-volume-wrap">
           <button type="button" class="btn btn-secondary btn-icon" id="previewMuteBtn" aria-label="Звук">
@@ -675,17 +750,21 @@
       </div>
 
       <div class="modal-footer preview-footer" id="previewFooterSource">
-        <div class="trim-inline-group">
-          <span class="trim-label">Старт</span>
-          <button type="button" class="btn btn-nudge" id="previewStartMinus">−1с</button>
-          <span class="trim-val mono" id="previewStartVal">00:00</span>
-          <button type="button" class="btn btn-nudge" id="previewStartPlus">+1с</button>
-        </div>
-        <div class="trim-inline-group">
-          <span class="trim-label">Конец</span>
-          <button type="button" class="btn btn-nudge" id="previewEndMinus">−1с</button>
-          <span class="trim-val mono" id="previewEndVal">00:00</span>
-          <button type="button" class="btn btn-nudge" id="previewEndPlus">+1с</button>
+        <div class="preview-trim-strip">
+          <div class="trim-inline preview-trim-group">
+            <span class="trim-inline-label">Старт</span>
+            <button type="button" class="btn btn-nudge" id="previewStartMinus" title="Начать на 1 сек раньше">−</button>
+            <span class="trim-inline-val mono" id="previewStartVal">00:00</span>
+            <button type="button" class="btn btn-nudge" id="previewStartPlus" title="Начать на 1 сек позже">+</button>
+          </div>
+          <span class="trim-inline-sep" aria-hidden="true"></span>
+          <div class="trim-inline preview-trim-group">
+            <span class="trim-inline-label">Конец</span>
+            <button type="button" class="btn btn-nudge" id="previewEndMinus" title="Закончить на 1 сек раньше">−</button>
+            <span class="trim-inline-val mono" id="previewEndVal">00:00</span>
+            <button type="button" class="btn btn-nudge" id="previewEndPlus" title="Закончить на 1 сек позже">+</button>
+          </div>
+          <span class="preview-dur-pill mono" id="previewDurPill" title="Длительность фрагмента">0.0с</span>
         </div>
         <div class="preview-footer-right">
           <button type="button" class="btn btn-secondary" data-close-modal="previewModal">Закрыть</button>
@@ -700,8 +779,13 @@
         </div>
       </div>
 
-      <div class="preview-shortcuts-bar mono" aria-hidden="true">
-        <span>Space</span> плей/пауза · <span>←/→</span> клип · <span>Q/E</span> старт · <span>A/D</span> конец · <span>X</span> выбрать · <span>Esc</span> закрыть
+      <div class="preview-shortcuts-bar" aria-hidden="true">
+        <span class="sc-item"><kbd>Space</kbd> плей/пауза</span>
+        <span class="sc-item"><kbd>←</kbd><kbd>→</kbd> клип</span>
+        <span class="sc-item"><kbd>Q</kbd><kbd>E</kbd> старт</span>
+        <span class="sc-item"><kbd>A</kbd><kbd>D</kbd> конец</span>
+        <span class="sc-item"><kbd>X</kbd> выбрать</span>
+        <span class="sc-item"><kbd>Esc</kbd> закрыть</span>
       </div>
     </div>
   </div>

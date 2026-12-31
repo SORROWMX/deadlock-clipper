@@ -1,6 +1,6 @@
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
-import { FFMPEG_PATH, probeVideo, createAbortError, throwIfAborted } from './ffprobe.js';
+import { BADGE_PROFILE, scoreRgbFrame } from './hud-score.js';
+import { FFMPEG_PATH, runRawStdout, probeVideo, createAbortError, throwIfAborted } from './ffprobe.js';
 import {
   loadAccounts,
   saveAccount,
@@ -31,6 +31,12 @@ const BADGE_W = 32;
 const BADGE_H = 32;
 const FRAME_BYTES = BADGE_W * BADGE_H * 3;
 const DEFAULT_PRE_MATCH_ESTIMATE_S = 55;
+
+// HUD size follows frame height. Keep the samples centered even on wide VODs.
+function hudCrop(widthRatio, heightRatio, top) {
+  const width = `min(iw\\,ih*16/9*${widthRatio})`;
+  return `crop=${width}:ih*${heightRatio}:(iw-ow)/2:ih*${top}`;
+}
 
 function scoreDeathBannerFrame(buf) {
   const W = 32;
@@ -101,7 +107,6 @@ export async function sampleDeathBannerScore(
       return null;
     });
   }
-  throwIfAborted(signal);
   const inputPath = segSlice ? segSlice.filePath : videoPath;
   const seekPosS = segSlice ? segSlice.offsetInsideS : safeTime;
   const useReconnect = !segSlice && isRemote;
@@ -113,7 +118,7 @@ export async function sampleDeathBannerScore(
     '-ss', seekPosS.toFixed(2),
     '-i', inputPath,
     '-frames:v', '1',
-    '-vf', 'crop=iw*0.17:ih*0.046:iw*0.415:ih*0.732,scale=32:16:flags=area',
+    '-vf', `${hudCrop(0.17, 0.046, 0.732)},scale=32:16:flags=area`,
     '-f', 'rawvideo',
     '-pix_fmt', 'rgb24',
     'pipe:1',
@@ -121,42 +126,11 @@ export async function sampleDeathBannerScore(
 
   let rawBuf;
   try {
-    rawBuf = await new Promise((resolve, reject) => {
-      const chunks = [];
-      let aborted = false;
-      const proc = spawn(FFMPEG_PATH, args, { windowsHide: true });
-      const timer = setTimeout(() => {
-        try { proc.kill('SIGKILL'); } catch {}
-      }, useReconnect ? 20_000 : 10_000);
-      const onAbort = signal
-        ? () => {
-            aborted = true;
-            clearTimeout(timer);
-            try { proc.kill('SIGKILL'); } catch {}
-            reject(createAbortError());
-          }
-        : null;
-      if (signal && onAbort) {
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      const cleanup = () => {
-        clearTimeout(timer);
-        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      };
-      proc.stdout.on('data', (chunk) => chunks.push(chunk));
-      proc.on('error', () => {
-        cleanup();
-        if (!aborted) resolve(Buffer.alloc(0));
-      });
-      proc.on('close', () => {
-        cleanup();
-        if (!aborted) resolve(Buffer.concat(chunks));
-      });
-    });
+    rawBuf = await runRawStdout(FFMPEG_PATH, args, { signal, timeoutMs: useReconnect ? 20_000 : 10_000 });
+  } catch (err) {
+    if (signal?.aborted || err.code === 'JOB_CANCELLED') throw createAbortError();
+    console.warn('[HUD] FFmpeg sample failed', err.code || err.signal);
+    rawBuf = Buffer.alloc(0);
   } finally {
     if (segSlice) await segSlice.cleanup();
   }
@@ -217,40 +191,6 @@ function extractAllPlayerDeaths(metadata, heroMap = null) {
     }));
 }
 
-function scoreRgbFrame(buf, offset) {
-  let redCount = 0;
-  let pureCount = 0;
-  let weightedSum = 0;
-  const totalPixels = BADGE_W * BADGE_H;
-
-  for (let i = 0; i < totalPixels; i++) {
-    const idx = offset + i * 3;
-    const r = buf[idx];
-    const g = buf[idx + 1];
-    const b = buf[idx + 2];
-
-    // Deadlock kill confirmation orb (УБИЙСТВО) is a pure crimson-red circle dead-center
-    // (excludes orange map walls and yellow weapon/ability sparks where G is high)
-    if (r >= 150 && g <= 92 && b <= 82 && (r - g) >= 82 && (r - b) >= 88) {
-      redCount++;
-      const purity = Math.min(r - g, r - b) / 255;
-      weightedSum += purity;
-      if (r >= 185 && g <= 65 && b <= 58 && (r - g) >= 120 && (r - b) >= 125) {
-        pureCount++;
-      }
-    }
-  }
-
-  const ratio = redCount / totalPixels;
-  const coreRatio = pureCount / totalPixels;
-  const meanWeight = weightedSum / totalPixels;
-  return {
-    ratio,
-    coreRatio,
-    score: meanWeight + coreRatio * 2.2,
-  };
-}
-
 function median(values) {
   if (!values.length) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -282,8 +222,6 @@ export async function sampleCenterBadgeScores(
     });
     // If direct segment fetch returned null for a known parsed playlist, don't stall on a 30s FFmpeg HLS timeout
   }
-  throwIfAborted(signal);
-
   const inputPath = segSlice ? segSlice.filePath : videoPath;
   const seekPosS = segSlice ? segSlice.offsetInsideS : safeStart;
   const useReconnect = !segSlice && isRemote;
@@ -295,7 +233,7 @@ export async function sampleCenterBadgeScores(
     '-ss', seekPosS.toFixed(2),
     '-t', safeDuration.toFixed(2),
     '-i', inputPath,
-    '-vf', `fps=${safeFps},crop=iw*0.12:ih*0.19:iw*0.44:ih*0.20,scale=${BADGE_W}:${BADGE_H}:flags=area`,
+    '-vf', `fps=${safeFps},${hudCrop(0.12, 0.19, 0.20)},scale=${BADGE_W}:${BADGE_H}:flags=area`,
     '-f', 'rawvideo',
     '-pix_fmt', 'rgb24',
     'pipe:1',
@@ -303,51 +241,20 @@ export async function sampleCenterBadgeScores(
 
   let rawBuf;
   try {
-    rawBuf = await new Promise((resolve, reject) => {
-      const chunks = [];
-      let aborted = false;
-      const proc = spawn(FFMPEG_PATH, args, { windowsHide: true });
-      const timer = setTimeout(() => {
-        try { proc.kill('SIGKILL'); } catch {}
-      }, useReconnect ? 30_000 : 12_000);
-      const onAbort = signal
-        ? () => {
-            aborted = true;
-            clearTimeout(timer);
-            try { proc.kill('SIGKILL'); } catch {}
-            reject(createAbortError());
-          }
-        : null;
-      if (signal && onAbort) {
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      const cleanup = () => {
-        clearTimeout(timer);
-        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      };
-
-      proc.stdout.on('data', (chunk) => chunks.push(chunk));
-      proc.on('error', () => {
-        cleanup();
-        if (!aborted) resolve(Buffer.alloc(0));
-      });
-      proc.on('close', () => {
-        cleanup();
-        if (!aborted) resolve(Buffer.concat(chunks));
-      });
-    });
+    rawBuf = await runRawStdout(FFMPEG_PATH, args, { signal, timeoutMs: useReconnect ? 30_000 : 12_000 });
+  } catch (err) {
+    if (signal?.aborted || err.code === 'JOB_CANCELLED') throw createAbortError();
+    console.warn('[HUD] FFmpeg sample failed', err.code || err.signal);
+    rawBuf = Buffer.alloc(0);
   } finally {
     if (segSlice) await segSlice.cleanup();
   }
 
-  const frameCount = Math.floor(rawBuf.length / FRAME_BYTES);
+  const frameCount = rawBuf.length / FRAME_BYTES;
+  if (!Number.isInteger(frameCount)) return [];
   const frames = [];
   for (let i = 0; i < frameCount; i++) {
-    const metrics = scoreRgbFrame(rawBuf, i * FRAME_BYTES);
+    const metrics = scoreRgbFrame(rawBuf, i * FRAME_BYTES, BADGE_W * BADGE_H, BADGE_PROFILE);
     frames.push({
       t: Math.round((safeStart + i / safeFps) * 100) / 100,
       idx: i,
@@ -440,42 +347,37 @@ export async function calibrateMatchOffset(
   } = {}
 ) {
   throwIfAborted(signal);
-  const hasUtc = vodStartUtcS != null && Number.isFinite(vodStartUtcS)
-    && matchStartUtcS != null && Number.isFinite(matchStartUtcS);
+  const hasUtc = Number.isFinite(vodStartUtcS) && vodStartUtcS > 0
+    && Number.isFinite(matchStartUtcS) && matchStartUtcS > 0;
 
   const rawOffsetS = hasUtc ? matchStartUtcS - vodStartUtcS : 0;
   const estimatedOffsetS = Math.round((rawOffsetS + preMatchEstimateS) * 10) / 10;
 
-  if (!hasUtc || !Array.isArray(kills) || kills.length === 0) {
-    return {
-      offsetS: estimatedOffsetS,
-      rawOffsetS,
-      deltaFromStartTimeS: preMatchEstimateS,
-      calibrated: false,
-      method: 'api_estimate',
-      confidence: 0,
-      matchedKills: 0,
-      totalCheckedKills: 0,
-    };
+  const estimate = {
+    offsetS: estimatedOffsetS,
+    rawOffsetS,
+    deltaFromStartTimeS: preMatchEstimateS,
+    calibrated: false,
+    method: hasUtc ? 'api_estimate' : 'missing_utc',
+    confidence: 0,
+    matchedKills: 0,
+    totalCheckedKills: 0,
+  };
+  if (!Array.isArray(kills) || !kills.length) return estimate;
+  // A local recording may start at game time zero with no UTC metadata.
+  // Only accept a visual alignment supported by independent kill badges.
+  if (!hasUtc) {
+    if (isRemote || kills.length < 2) return estimate;
+    searchRadiusS = Math.max(searchRadiusS, DEFAULT_PRE_MATCH_ESTIMATE_S + 3);
   }
 
   const validKills = kills.filter((k) => {
     const approx = estimatedOffsetS + k.gameTimeS;
-    return approx >= 5 && (!Number.isFinite(vodDurationS) || approx <= vodDurationS - 5);
+    const margin = hasUtc ? 0 : searchRadiusS;
+    return approx + margin >= 5 && (!Number.isFinite(vodDurationS) || approx - margin <= vodDurationS - 5);
   });
 
-  if (validKills.length === 0) {
-    return {
-      offsetS: estimatedOffsetS,
-      rawOffsetS,
-      deltaFromStartTimeS: preMatchEstimateS,
-      calibrated: false,
-      method: 'api_estimate',
-      confidence: 0,
-      matchedKills: 0,
-      totalCheckedKills: 0,
-    };
-  }
+  if (!validKills.length) return estimate;
 
   const sampledKills = pickWellSpacedKills(validKills, maxKills);
 
@@ -493,18 +395,7 @@ export async function calibrateMatchOffset(
   });
 
   const nonEmptyWindows = coarseWindows.filter((w) => w.frames.length >= 4);
-  if (nonEmptyWindows.length === 0) {
-    return {
-      offsetS: estimatedOffsetS,
-      rawOffsetS,
-      deltaFromStartTimeS: preMatchEstimateS,
-      calibrated: false,
-      method: 'api_estimate',
-      confidence: 0,
-      matchedKills: 0,
-      totalCheckedKills: 0,
-    };
-  }
+  if (!nonEmptyWindows.length) return estimate;
 
   let bestCoarse = null;
   for (let shift = -searchRadiusS; shift <= searchRadiusS; shift += 1) {
@@ -517,63 +408,96 @@ export async function calibrateMatchOffset(
   }
 
   // Require meaningful multi-kill visual evidence before overriding the API estimate
-  if (!bestCoarse || (nonEmptyWindows.length >= 3 && bestCoarse.hits < 2) || bestCoarse.avgSpike < 0.025) {
+  if (!bestCoarse || ((!hasUtc || nonEmptyWindows.length >= 3) && bestCoarse.hits < 2) || bestCoarse.avgSpike < 0.025) {
     return {
-      offsetS: estimatedOffsetS,
-      rawOffsetS,
-      deltaFromStartTimeS: preMatchEstimateS,
-      calibrated: false,
-      method: 'api_estimate',
+      ...estimate,
       confidence: Math.min(1, (bestCoarse?.avgSpike || 0) / 0.12),
       matchedKills: bestCoarse?.hits || 0,
       totalCheckedKills: nonEmptyWindows.length,
     };
   }
 
-  // Fine refinement: ±2.5s around coarse winner at 2 fps on up to 3 kills (stays inside cached 10s segments on Twitch)
-  const fineKills = pickWellSpacedKills(sampledKills, 3);
+  // Precise onset refinement: sample 10 fps around each candidate kill and walk back from peak
+  // to the FIRST frame the crimson УБИЙСТВО circle appears (>= 22% of peak, allowing 1 flicker frame).
+  // Eliminates the systematic -1.3s..-2.3s early bias from wide-window shift matching.
+  const fineKills = pickWellSpacedKills(sampledKills, isRemote ? 3 : 5);
   const coarseOffsetS = estimatedOffsetS + bestCoarse.shiftS;
+  const fineFps = 10;
+  const finePrePadS = 1.5;
+  const finePostPadS = 4;
+  const fineLen = finePrePadS + finePostPadS;
   const fineWindows = await runWithConcurrency(fineKills, coarseConcurrency, async (k) => {
     const expectedVodS = coarseOffsetS + k.gameTimeS;
-    const finePad = isRemote ? 2 : 4;
-    const fineLen = isRemote ? 6 : 10;
-    const winStart = Math.max(0, expectedVodS - finePad);
+    const winStart = Math.max(0, expectedVodS - finePrePadS);
     const maxLen = Number.isFinite(vodDurationS)
       ? Math.max(1, vodDurationS - winStart)
       : fineLen;
-    const frames = await sampleCenterBadgeScores(videoPath, winStart, Math.min(fineLen, maxLen), 2, { isRemote, vodId, signal });
+    const frames = await sampleCenterBadgeScores(videoPath, winStart, Math.min(fineLen, maxLen), fineFps, { isRemote, vodId, signal });
     return { kill: k, expectedVodS, frames };
   });
 
-  const nonEmptyFine = fineWindows.filter((w) => w.frames.length >= 4);
+  const nonEmptyFine = fineWindows.filter((w) => w.frames.length >= 6);
   let bestFineShift = 0;
   let bestFineAvg = bestCoarse.avgSpike;
   let bestFineHits = bestCoarse.hits;
+  let onsetCalibrated = false;
 
   if (nonEmptyFine.length > 0) {
-    let bestFine = null;
-    for (let shift = -3; shift <= 3; shift += 0.5) {
-      const res = scoreShiftAcrossWindows(nonEmptyFine, shift, 2.4);
-      const hitRate = res.hits / res.total;
-      const rank = hitRate * 0.6 + Math.min(0.4, res.avgSpike * 2.0);
-      if (!bestFine || rank > bestFine.rank) {
-        bestFine = { ...res, hitRate, rank };
+    const onsetDeltas = [];
+    let firstAnchorS = -Infinity;
+    let spikeSum = 0;
+    for (const w of nonEmptyFine) {
+      const frames = w.frames;
+      const base = median(frames.map((f) => f.score));
+      let bestIdx = -1;
+      for (let i = 0; i < frames.length; i++) {
+        if (bestIdx < 0 || frames[i].score > frames[bestIdx].score) bestIdx = i;
       }
+      if (bestIdx < 0) continue;
+      const best = frames[bestIdx];
+      const spike = best.score - base;
+      if (spike < 0.015 || best.coreRatio < 0.004) continue;
+
+      const onsetScore = base + Math.max(0.008, spike * 0.22);
+      const onsetCore = Math.max(0.0015, best.coreRatio * 0.22);
+      const minWalkT = Math.max(w.expectedVodS - finePrePadS, best.t - 1.4);
+      let onsetIdx = bestIdx;
+      let misses = 0;
+      for (let i = bestIdx - 1; i >= 0; i--) {
+        const fr = frames[i];
+        if (fr.t < minWalkT) break;
+        if (fr.score >= onsetScore && fr.coreRatio >= onsetCore) {
+          onsetIdx = i;
+          misses = 0;
+        } else if (++misses > 1) {
+          break;
+        }
+      }
+      if (!hasUtc && onsetDeltas.length && w.expectedVodS - firstAnchorS < 5) continue;
+      if (!onsetDeltas.length) firstAnchorS = w.expectedVodS;
+      onsetDeltas.push(frames[onsetIdx].t - w.expectedVodS);
+      spikeSum += spike;
     }
-    if (bestFine && bestFine.hits >= Math.min(2, nonEmptyFine.length)) {
-      bestFineShift = bestFine.shiftS;
-      bestFineAvg = Math.max(bestFine.avgSpike, bestCoarse.avgSpike);
-      bestFineHits = Math.max(bestFine.hits, bestCoarse.hits);
+
+    if (onsetDeltas.length >= (hasUtc ? Math.min(2, sampledKills.length) : 2)) {
+      bestFineShift = median(onsetDeltas);
+      if (!hasUtc && onsetDeltas.filter(d => Math.abs(d - bestFineShift) <= 1).length < 2) return estimate;
+      bestFineAvg = Math.max(spikeSum / onsetDeltas.length, bestCoarse.avgSpike);
+      bestFineHits = Math.max(onsetDeltas.length, bestCoarse.hits);
+      onsetCalibrated = true;
     }
   }
 
+  if (!hasUtc && !onsetCalibrated) return estimate;
+  const isOnset = Boolean(onsetCalibrated);
   const finalOffsetS = Math.round((coarseOffsetS + bestFineShift) * 10) / 10;
   return {
     offsetS: finalOffsetS,
     rawOffsetS,
     deltaFromStartTimeS: Math.round((finalOffsetS - rawOffsetS) * 10) / 10,
     calibrated: true,
-    method: 'kill_badge_calibrated',
+    onsetCalibrated: isOnset,
+    method: isOnset ? 'kill_badge_onset' : 'kill_badge_calibrated',
     confidence: Math.round(Math.min(1, bestFineAvg / 0.14) * 100) / 100,
     matchedKills: bestFineHits,
     totalCheckedKills: nonEmptyWindows.length,
@@ -925,7 +849,7 @@ export async function analyzeVod({
     twitchMeta = video.twitchMeta;
   } else {
     emit({ stage: 'probe', percent: 5, message: 'Чтение метаданных видео и timed_id3...' });
-    video = await probeVideo(videoPath);
+    video = await probeVideo(videoPath, { signal });
     ffmpegInputPath = video.path;
     displayVideoPath = video.path;
   }
@@ -933,7 +857,7 @@ export async function analyzeVod({
   const heroMap = await getHeroMap().catch(() => ({}));
 
   const vodStartUtcS = video.vodStartUtcS;
-  const vodStartUtc = video.creationTimeIso || null;
+  const vodStartUtc = vodStartUtcS != null ? video.creationTimeIso : null;
 
   const cleanSteamId3 = steamId3 && String(steamId3).trim()
     ? normalizeSteamId3(steamId3)
@@ -947,6 +871,9 @@ export async function analyzeVod({
   let preloadedMetadata = null;
   let usedCache = false;
   const warnings = [];
+  if (!isTwitch && vodStartUtcS == null && video.creationTimeIso) {
+    warnings.push('Дата создания файла не подтверждает начало трансляции. Проверьте синхронизацию клипов.');
+  }
   let lastHistoryError = null;
   let ocrMatchIds = [];
 
@@ -1263,6 +1190,9 @@ export async function analyzeVod({
       }
     );
 
+    if (!calibration.calibrated) {
+      warnings.push(`Матч #${mId}: визуальная синхронизация не подтверждена. Начальное смещение ${calibration.offsetS} с, проверьте таймкоды.`);
+    }
     const offsetTable = await calibratePauseOffsetTable(
       ffmpegInputPath,
       player,
@@ -1296,6 +1226,7 @@ export async function analyzeVod({
       offsetS: calibration.offsetS,
       offsetTable,
       offsetCalibrated: calibration.calibrated || offsetTable.length > 1,
+      onsetCalibrated: Boolean(calibration.onsetCalibrated),
       offsetMethod: offsetTable.length > 1 ? 'pause_aware_death_banner' : calibration.method,
       offsetConfidence: calibration.confidence,
       matchedKills: calibration.matchedKills,
@@ -1365,7 +1296,11 @@ export async function calibratePauseOffsetTable(
     .sort((a, b) => a.gameTimeS - b.gameTimeS);
 
   const stepS = isRemote ? 10 : 6;
-  const maxDeltaS = isRemote ? 150 : 240;
+  // Cap work per death. Longer pauses can be enabled without changing detection logic.
+  const configuredLimit = Number(process.env.DEADLOCK_PAUSE_SEARCH_SECONDS);
+  const maxDeltaS = Number.isFinite(configuredLimit) && configuredLimit > 0
+    ? Math.max(stepS, Math.min(900, configuredLimit))
+    : isRemote ? 150 : 240;
   const maxChecks = isRemote ? 10 : 20;
   let currentOffsetS = Math.round(baseOffsetS * 10) / 10;
 
@@ -1425,13 +1360,14 @@ export async function calibratePauseOffsetTable(
         throwIfAborted(signal);
         const mid = (lo + hi) / 2;
         const s = await sampleDeathBannerScore(videoPath, mid, { isRemote, vodId, signal });
-        if (s.unreachable) break;
+        if (s.unreachable) { hi = NaN; break; }
         if (s.hit) {
           hi = mid;
         } else {
           lo = mid;
         }
       }
+      if (!Number.isFinite(hi)) continue;
       const onsetVodS = hi;
       const newOffsetS = Math.round((onsetVodS - d.gameTimeS) * 10) / 10;
       const pauseDeltaS = Math.round((newOffsetS - currentOffsetS) * 10) / 10;
@@ -1494,6 +1430,7 @@ export async function switchMatchPlayer({
   matchId,
   steamId3,
   offsetS,
+  offsetTable = null,
   prePadS = 6,
   postPadS = 3,
   mergeGapS = 9,
@@ -1528,22 +1465,27 @@ export async function switchMatchPlayer({
       }
     }
   } else {
-    const pv = await probeVideo(videoPath).catch(() => null);
+    const pv = await probeVideo(videoPath);
     if (pv?.durationS) vodDurationS = pv.durationS;
     if (pv?.path) displayVideoPath = pv.path;
   }
 
   const startTimeUtcS = Number(info.start_time || 0);
   const effectiveOffsetS = Number.isFinite(Number(offsetS)) ? Number(offsetS) : 0;
+  const pauses = Array.isArray(offsetTable)
+    ? offsetTable.filter((p) => Number.isFinite(p?.fromGameTimeS) && Number.isFinite(p.offsetS))
+      .sort((a, b) => a.fromGameTimeS - b.fromGameTimeS)
+    : [];
 
   const inVodKills = kills.filter((k) => {
-    const vodEventS = effectiveOffsetS + k.gameTimeS;
+    const vodEventS = resolveOffsetFromTable(pauses, effectiveOffsetS, k.gameTimeS) + k.gameTimeS;
     return vodEventS >= 0 && (!Number.isFinite(vodDurationS) || vodDurationS <= 0 || vodEventS <= vodDurationS - 0.5);
   });
 
   const clips = mergeKillsIntoClips(inVodKills, {
     matchId: cleanMatchId,
     offsetS: effectiveOffsetS,
+    offsetTable: pauses,
     videoPath: displayVideoPath,
     prePadS: Number(prePadS) || 6,
     postPadS: Number(postPadS) || 3,
@@ -1557,6 +1499,8 @@ export async function switchMatchPlayer({
       heroId: player.hero_id ?? null,
       heroName: getHeroName(player.hero_id, heroMap),
       offsetS: effectiveOffsetS,
+      offsetTable: pauses,
+      onsetCalibrated: false,
       offsetCalibrated: true,
       offsetMethod: 'manual_switch',
       startTimeUtc: startTimeUtcS ? new Date(startTimeUtcS * 1000).toISOString() : null,

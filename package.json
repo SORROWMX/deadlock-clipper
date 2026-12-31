@@ -5,6 +5,7 @@
   "type": "module",
   "main": "src/server.js",
   "scripts": {
+    "test": "node --test test/clipper.test.js",
     "start": "node src/server.js",
     "setup-ffmpeg": "powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1"
   },

@@ -50,8 +50,16 @@ const state = {
   lastMergeGapS: 9,
   matches: [],
   clips: [], // enriched flat array
+  clipById: new Map(),
   activeMatchId: 'all',
+  scoreFilter: 'all', // 'all' | 'good' (36+) | 'top' (50+)
+  onlyMulti: false,
+  hideTrades: false,
+  onlySelected: false,
   sortMode: 'time', // 'time' | 'score'
+  lastSelectedAnchorId: null,
+  lastSelectionSnapshot: null,
+  storageQuotaWarned: false,
 
   preset: 'blur_bg',
   encoder: 'auto',
@@ -74,6 +82,9 @@ const state = {
   isCancelling: false,
   activeRenderClipIds: new Set(),
   eventSource: null,
+  progressHideTimer: null,
+  activeModalId: null,
+  modalReturnFocus: new Map(),
 
   // File browser state
   browse: {
@@ -92,11 +103,19 @@ const state = {
     draggingScrubber: false,
     reloadTimer: null,
     autoplayPending: false,
+    playingKey: null,
     guide916: false,
-    prefetched: new Set(),
+    playbackRate: 1,
+    prefetchQueue: [],
+    activePrefetch: new Map(),
     readyKeys: new Set(),
+    snappedMarkersCache: new Map(),
+    markerRequest: null,
     warmupToken: 0,
     hoverTimer: null,
+    lastHoverCardId: null,
+    focusTimer: null,
+    maxPrefetchConcurrency: 2,
   },
 
   // Roster modal state
@@ -173,9 +192,17 @@ const els = {
   selectTop5Btn: $('selectTop5Btn'),
   selectAllBtn: $('selectAllBtn'),
   deselectAllBtn: $('deselectAllBtn'),
-  selectMultiBtn: $('selectMultiBtn'),
   recalcTimingsBtn: $('recalcTimingsBtn'),
   resetSessionBtn: $('resetSessionBtn'),
+  clipsFilterBar: $('clipsFilterBar'),
+  filterChips: $('filterChips'),
+  onlyMultiToggle: $('onlyMultiToggle'),
+  onlyMultiCount: $('onlyMultiCount'),
+  hideTradesToggle: $('hideTradesToggle'),
+  onlySelectedToggle: $('onlySelectedToggle'),
+  onlySelectedCount: $('onlySelectedCount'),
+  retryErrorsBtn: $('retryErrorsBtn'),
+  emptyResetFilterBtn: $('emptyResetFilterBtn'),
 
   emptyState: $('emptyState'),
   emptyTitle: $('emptyTitle'),
@@ -208,6 +235,9 @@ const els = {
   previewModal: $('previewModal'),
   previewModalTitle: $('previewModalTitle'),
   previewScoreBadge: $('previewScoreBadge'),
+  previewNavPill: $('previewNavPill'),
+  previewPrevBtn: $('previewPrevBtn'),
+  previewNextBtn: $('previewNextBtn'),
   previewCounter: $('previewCounter'),
   previewSubtitle: $('previewSubtitle'),
   previewSelectToggleBtn: $('previewSelectToggleBtn'),
@@ -218,6 +248,7 @@ const els = {
   previewSourceTab: $('previewSourceTab'),
   previewExportedTab: $('previewExportedTab'),
   previewStage: $('previewStage'),
+  previewPosterBg: $('previewPosterBg'),
   previewVideo: $('previewVideo'),
   previewLoadingOverlay: $('previewLoadingOverlay'),
   previewLoadingText: $('previewLoadingText'),
@@ -230,7 +261,9 @@ const els = {
   previewPlayIcon: $('previewPlayIcon'),
   previewReplayBtn: $('previewReplayBtn'),
   previewScrubber: $('previewScrubber'),
+  previewScrubberMarkers: $('previewScrubberMarkers'),
   previewTimeLabel: $('previewTimeLabel'),
+  previewSpeedGroup: $('previewSpeedGroup'),
   previewMuteBtn: $('previewMuteBtn'),
   previewMuteIcon: $('previewMuteIcon'),
   previewVolumeSlider: $('previewVolumeSlider'),
@@ -241,6 +274,7 @@ const els = {
   previewEndMinus: $('previewEndMinus'),
   previewEndPlus: $('previewEndPlus'),
   previewEndVal: $('previewEndVal'),
+  previewDurPill: $('previewDurPill'),
   previewFooterExported: $('previewFooterExported'),
   previewExportedMeta: $('previewExportedMeta'),
   previewOpenFolderBtn: $('previewOpenFolderBtn'),
@@ -345,15 +379,43 @@ function getMultiBadgeText(clip) {
   return k >= 6 ? '6K+' : `${k}K`;
 }
 
-function showToast(message, kind = 'info', ttlMs = 4200) {
+function showToast(message, kind = 'info', ttlMs = 4200, action = null, dedupeKey = '') {
+  if (dedupeKey && els.toastContainer) {
+    els.toastContainer.querySelectorAll(`.toast[data-dedupe-key="${CSS.escape(dedupeKey)}"]`).forEach((n) => n.remove());
+  }
   const el = document.createElement('div');
   el.className = `toast ${kind === 'ok' ? 'is-ok' : kind === 'err' ? 'is-err' : kind === 'warn' ? 'is-warn' : ''}`;
-  el.textContent = message;
+  if (dedupeKey) el.dataset.dedupeKey = dedupeKey;
+  const textSpan = document.createElement('span');
+  textSpan.className = 'toast-text';
+  textSpan.textContent = message;
+  el.appendChild(textSpan);
+
+  let removeTimer = null;
+  let fadeTimer = null;
+  const dismiss = () => {
+    if (removeTimer) clearTimeout(removeTimer);
+    if (fadeTimer) clearTimeout(fadeTimer);
+    el.remove();
+  };
+
+  if (action && action.label && typeof action.onClick === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action-btn';
+    btn.textContent = action.label;
+    btn.addEventListener('click', () => {
+      action.onClick();
+      dismiss();
+    });
+    el.appendChild(btn);
+  }
+
   els.toastContainer.appendChild(el);
-  setTimeout(() => {
+  fadeTimer = setTimeout(() => {
     el.style.opacity = '0';
     el.style.transition = 'opacity 0.18s ease';
-    setTimeout(() => el.remove(), 200);
+    removeTimer = setTimeout(() => el.remove(), 200);
   }, ttlMs);
 }
 
@@ -391,6 +453,7 @@ async function apiFetch(url, options = {}) {
 // Local preferences & session persistence
 const PREFS_KEY = 'deadlock_clipper_prefs_v1';
 const SESSION_KEY = 'deadlock_clipper_session_v1';
+const SESSION_VERSION = 2;
 let sessionSaveTimer = null;
 let sessionDirty = false;
 let prefsSaveTimer = null;
@@ -409,9 +472,10 @@ function flushSessionState() {
       return;
     }
     const payload = {
+      schemaVersion: SESSION_VERSION,
       savedAt: Date.now(),
       videoPath: state.videoPath,
-      displaySource: els.videoPathInput.value.trim(),
+      displaySource: state.displaySource,
       videoDurationS: state.videoDurationS,
       activeMatchId: state.activeMatchId,
       lastMergeGapS: state.lastMergeGapS,
@@ -420,11 +484,25 @@ function flushSessionState() {
         // Keep match metadata & rosters; clips are stored flat with user trims/selection
         matches: state.matches.map((m) => ({ ...m, clips: [] })),
       },
-      clips: state.clips.map((c) => ({ ...c, exportError: null })),
+      clips: state.clips.map((c) => {
+        const { thumbUrl: _thumb, ...rest } = c;
+        return rest;
+      }),
     };
     localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
-  } catch {
-    // Ignore storage quota or serialization errors
+    state.storageQuotaWarned = false;
+  } catch (err) {
+    if (!state.storageQuotaWarned) {
+      state.storageQuotaWarned = true;
+      const isQuota = err && (err.name === 'QuotaExceededError' || err.code === 22);
+      showToast(
+        isQuota
+          ? 'Сессия слишком большая для автосохранения (лимит браузера)'
+          : 'Не удалось автосохранить сессию в браузере',
+        'warn',
+        5500,
+      );
+    }
   }
 }
 
@@ -446,28 +524,50 @@ function loadSessionState() {
     if (!s || typeof s !== 'object' || !Array.isArray(s.clips) || s.clips.length === 0) {
       return false;
     }
-    state.videoPath = typeof s.videoPath === 'string' ? s.videoPath : state.videoPath;
+    const version = s.schemaVersion ?? 1;
+    if (![1, SESSION_VERSION].includes(version) || !s.analyzeResult || typeof s.analyzeResult !== 'object') return false;
+    // Legacy sessions could store an unsubmitted path next to the previous analysis.
+    const source = s.analyzeResult.videoPath || s.videoPath;
+    if (typeof source !== 'string' || !source.trim()) return false;
+    s.clips = s.clips.filter((c) => c?.id != null && Number.isFinite(c.vodStartS)
+      && Number.isFinite(c.vodEndS) && c.vodEndS > c.vodStartS);
+    if (!s.clips.length) return false;
+    state.videoPath = source;
     state.displaySource =
       typeof s.displaySource === 'string' && s.displaySource.trim()
         ? s.displaySource.trim()
         : '';
     state.videoDurationS = Number(s.videoDurationS) || 0;
     state.lastMergeGapS = Number(s.lastMergeGapS) || state.mergeGapS;
-    state.analyzeResult = s.analyzeResult && typeof s.analyzeResult === 'object' ? s.analyzeResult : null;
-    state.matches = Array.isArray(s.analyzeResult?.matches) ? s.analyzeResult.matches : [];
-    state.clips = s.clips.filter((c) => c && typeof c === 'object' && c.id != null);
+    state.analyzeResult = s.analyzeResult;
+    state.matches = Array.isArray(s.analyzeResult.matches)
+      ? s.analyzeResult.matches.map((m) => ({ ...m, clips: [] }))
+      : [];
+    state.clips = s.clips.map((c) => ({
+      ...c,
+      onsetCalibrated: hasCalibration(c),
+      thumbUrl: c.thumbUrl || buildThumbUrl(state.videoPath, Number.isFinite(c.vodEventS) ? c.vodEventS : c.vodStartS),
+      exportError: typeof c.exportError === 'string' ? c.exportError : null,
+    }));
+    rebuildClipIndex();
     state.activeMatchId = typeof s.activeMatchId === 'string' ? s.activeMatchId : 'all';
+    resetFiltersState();
+    state.lastSelectedAnchorId = null;
+    state.lastSelectionSnapshot = null;
     if (
       state.activeMatchId !== 'all' &&
       !state.matches.some((m) => String(m.matchId) === state.activeMatchId)
     ) {
       state.activeMatchId = 'all';
     }
-    return state.clips.length > 0;
-  } catch {
+    if (version === 1) saveSessionState();
+    return true;
+  } catch (err) {
+    console.debug('[loadSessionState]', err.name);
     try {
       localStorage.removeItem(SESSION_KEY);
-    } catch {
+    } catch (err) {
+      console.debug('[loadSessionState]', err.name);
       // ignore
     }
     return false;
@@ -475,9 +575,15 @@ function loadSessionState() {
 }
 
 function resetSessionState() {
+  clearTimeout(sessionSaveTimer);
+  sessionSaveTimer = null;
+  sessionDirty = false;
+  state.videoPath = '';
+  state.videoDurationS = 0;
   try {
     localStorage.removeItem(SESSION_KEY);
-  } catch {
+  } catch (err) {
+    console.debug('[resetSessionState]', err.name);
     // ignore
   }
   closeEventSource();
@@ -485,32 +591,34 @@ function resetSessionState() {
   state.displaySource = '';
   state.matches = [];
   state.clips = [];
+  rebuildClipIndex();
   state.activeMatchId = 'all';
-  state.preview.prefetched.clear();
-  state.preview.readyKeys.clear();
-  state.preview.warmupToken++;
+  resetFiltersState();
+  state.lastSelectedAnchorId = null;
+  state.lastSelectionSnapshot = null;
+  resetPreviewSession();
   syncSourceModeUI();
   els.progressPanel.hidden = true;
   hideApiBanner();
   renderVodMeta(null);
   renderMatchTabs();
   renderClipsGrid();
-  updateButtonsState();
   updateExportBar();
   showToast('Сессия сброшена', 'info');
 }
 
+// The text box is a draft. Only a completed analysis owns the active timeline.
 function isClipMode() {
-  const val = String(els.videoPathInput?.value || '').trim();
-  if (!val) return false;
-  if (isTwitchClipUrl(val)) return true;
-  if (isTwitchVodUrl(val)) return false;
-  if (state.analyzeResult?.sourceType === 'twitch_clip') {
-    const metaUrl = String(state.analyzeResult?.twitchMeta?.canonicalUrl || '').trim();
-    const internalPath = String(state.analyzeResult?.videoPath || '').trim();
-    return val === metaUrl || val === internalPath;
-  }
-  return false;
+  return state.analyzeResult?.sourceType === 'twitch_clip';
+}
+
+function isImportedClip(clip) {
+  return clip?.matchId === 'clip' || clip?.multiLabel === 'CLIP';
+}
+
+function hasCalibration(clip) {
+  return clip.onsetCalibrated === true
+    || state.matches.some((m) => String(m.matchId) === String(clip.matchId) && m.onsetCalibrated === true);
 }
 
 function syncSourceModeUI() {
@@ -540,10 +648,11 @@ function loadLocalPrefs() {
     if (typeof p.prePadS === 'number' && p.prePadS >= 0 && p.prePadS <= 30) state.prePadS = p.prePadS;
     if (typeof p.postPadS === 'number' && p.postPadS >= 0 && p.postPadS <= 30) state.postPadS = p.postPadS;
     if (typeof p.mergeGapS === 'number' && p.mergeGapS >= 1 && p.mergeGapS <= 30) state.mergeGapS = p.mergeGapS;
-    if (typeof p.videoPath === 'string') state.videoPath = p.videoPath;
+    if (typeof p.videoPath === 'string') els.videoPathInput.value = p.videoPath;
     if (typeof p.outputDir === 'string') state.outputDir = p.outputDir;
     if (typeof p.encoder === 'string') state.encoder = p.encoder;
-  } catch {
+  } catch (err) {
+    console.debug('[loadLocalPrefs]', err.name);
     // Ignore storage errors
   }
 }
@@ -570,12 +679,13 @@ function flushLocalPrefs() {
         prePadS: state.prePadS,
         postPadS: state.postPadS,
         mergeGapS: state.mergeGapS,
-        videoPath: state.videoPath,
+        videoPath: els.videoPathInput.value.trim(),
         outputDir: state.outputDir,
         sortMode: state.sortMode,
       }),
     );
-  } catch {
+  } catch (err) {
+    console.debug('[flushLocalPrefs]', err.name);
     // Ignore storage errors
   }
 }
@@ -618,24 +728,29 @@ async function loadHealth() {
     els.ffmpegStatusText.textContent = data.ok ? compactEnc : 'Нет FFmpeg';
     els.ffmpegStatusText.title = `FFmpeg ${verShort} · ${encFull}\n${data.ffmpegPath || ''}`;
 
-    // Populate encoder dropdown
+    // Populate encoder dropdown with compact labels so sidebar select never truncates awkwardly
+    const shortEncLabel = (enc) => {
+      const id = String(enc?.id || '').toLowerCase();
+      if (id.includes('nvenc')) return 'NVIDIA NVENC (GPU)';
+      if (id.includes('amf')) return 'AMD AMF (GPU)';
+      if (id.includes('qsv')) return 'Intel QSV (GPU)';
+      if (id === 'libx264' || id.includes('x264')) return 'CPU (libx264)';
+      return String(enc?.label || enc?.id || 'CPU').replace(/\s*[—-]\s*рекомендуем.*$/i, '').trim();
+    };
+
     els.encoderSelect.innerHTML = '';
     const autoOpt = document.createElement('option');
     autoOpt.value = 'auto';
     autoOpt.textContent = activeEnc
-      ? `Авто (${activeEnc.label || activeEnc.id})`
-      : 'Авто (рекомендуется)';
+      ? `Авто · ${shortEncLabel(activeEnc)}`
+      : 'Авто';
     els.encoderSelect.appendChild(autoOpt);
 
     for (const enc of encoders) {
       const opt = document.createElement('option');
       opt.value = enc.id;
-      const suffix = enc.available
-        ? enc.recommended
-          ? ' — рекомендуемый'
-          : ''
-        : ' (недоступен)';
-      opt.textContent = `${enc.label || enc.id}${suffix}`;
+      const suffix = enc.available ? '' : ' (недоступен)';
+      opt.textContent = `${shortEncLabel(enc)}${suffix}`;
       if (!enc.available) opt.disabled = true;
       els.encoderSelect.appendChild(opt);
     }
@@ -659,7 +774,8 @@ async function checkServerStaleness() {
     const data = await apiFetch('/api/health');
     state.health = data;
     els.staleServerBanner.hidden = !Boolean(data.stale);
-  } catch {
+  } catch (err) {
+    console.debug('[checkServerStaleness]', err.name);
     // Ignore transient check errors
   }
 }
@@ -760,7 +876,7 @@ function renderCacheStats(stats) {
 async function openSettingsModal() {
   disarmClearButton();
   els.settingsApiKeyInput.value = '';
-  els.settingsModal.hidden = false;
+  openModal('settingsModal');
   els.settingsModalFootInfo.textContent = state.health?.buildId
     ? `build: ${state.health.buildId}`
     : '';
@@ -885,7 +1001,8 @@ function loadRecentSources() {
     state.recentSources = Array.isArray(parsed)
       ? parsed.filter((x) => typeof x === 'string' && x.trim()).slice(0, 6)
       : [];
-  } catch {
+  } catch (err) {
+    console.debug('[loadRecentSources]', err.name);
     state.recentSources = [];
   }
 }
@@ -893,7 +1010,8 @@ function loadRecentSources() {
 function saveRecentSources() {
   try {
     localStorage.setItem(RECENT_KEY, JSON.stringify(state.recentSources.slice(0, 6)));
-  } catch {
+  } catch (err) {
+    console.debug('[saveRecentSources]', err.name);
     // Ignore storage errors
   }
 }
@@ -1063,11 +1181,12 @@ function renderStreamerChips(selectSteamId) {
   const autoActive = !state.selectedAccountId;
   let html = `
     <button type="button" class="streamer-chip ${autoActive ? 'is-active' : ''}" data-account-id="" role="radio" aria-checked="${autoActive}" title="Автоматический поиск стримера по сохранённым аккаунтам и маркеру убийства">
-      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <svg class="streamer-row-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="11" cy="11" r="7" />
         <path d="M21 21l-4.35-4.35" />
       </svg>
-      <span>Автопоиск</span>
+      <span class="streamer-row-name">Автопоиск</span>
+      <span class="streamer-row-meta">авто</span>
     </button>
   `;
 
@@ -1076,11 +1195,13 @@ function renderStreamerChips(selectSteamId) {
     const active = state.selectedAccountId === idStr;
     const name = acc.name || `ID ${idStr}`;
     html += `
-      <button type="button" class="streamer-chip ${active ? 'is-active' : ''}" data-account-id="${escapeHtml(idStr)}" role="radio" aria-checked="${active}" title="${escapeHtml(name)} — Steam ID3: ${escapeHtml(idStr)}">
-        <span>${escapeHtml(name)}</span>
-        <span class="streamer-chip-id">${escapeHtml(idStr)}</span>
-        <span class="streamer-chip-del" data-delete-account="${escapeHtml(idStr)}" role="button" tabindex="0" title="Удалить аккаунт" aria-label="Удалить ${escapeHtml(name)}">×</span>
-      </button>
+      <div class="streamer-chip streamer-account ${active ? 'is-active' : ''}">
+        <button type="button" class="streamer-select" data-account-id="${escapeHtml(idStr)}" role="radio" aria-checked="${active}" title="${escapeHtml(name)} — Steam ID3: ${escapeHtml(idStr)}">
+          <span class="streamer-row-name">${escapeHtml(name)}</span>
+          <span class="streamer-chip-id mono">${escapeHtml(idStr)}</span>
+        </button>
+        <button type="button" class="streamer-chip-del" data-delete-account="${escapeHtml(idStr)}" title="Удалить аккаунт" aria-label="Удалить ${escapeHtml(name)}">×</button>
+      </div>
     `;
   }
 
@@ -1185,11 +1306,14 @@ async function cancelActiveJob() {
 // Close active SSE & active job persistence
 const ACTIVE_JOB_KEY = 'deadlock_clipper_active_job_v1';
 
-function saveActiveJob(jobId, type) {
+function saveActiveJob(jobId, type, renderKeys) {
   try {
     if (!jobId) localStorage.removeItem(ACTIVE_JOB_KEY);
-    else localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify({ jobId, type, savedAt: Date.now() }));
-  } catch {
+    else localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify({
+      jobId, type, savedAt: Date.now(), renderKeys: renderKeys && [...renderKeys],
+    }));
+  } catch (err) {
+    console.debug('[saveActiveJob]', err.name);
     // Ignore storage errors
   }
 }
@@ -1201,7 +1325,8 @@ function loadActiveJob() {
     const j = JSON.parse(raw);
     if (!j || !j.jobId || (j.type !== 'analyze' && j.type !== 'export')) return null;
     return j;
-  } catch {
+  } catch (err) {
+    console.debug('[loadActiveJob]', err.name);
     return null;
   }
 }
@@ -1210,21 +1335,30 @@ function clearActiveJob() {
   saveActiveJob(null);
 }
 
+function clearProgressHideTimer() {
+  if (state.progressHideTimer) {
+    clearTimeout(state.progressHideTimer);
+    state.progressHideTimer = null;
+  }
+}
+
 function closeEventSource() {
+  clearProgressHideTimer();
   if (state.eventSource) {
     state.eventSource.close();
     state.eventSource = null;
   }
 }
 
-function attachAnalyzeJob(jobId) {
+function bindJobLifecycle(jobId, kind, { renderKeys, onReset, onProgress, onDone, onCancelled, onServerError, onDisconnect, extraEvents }) {
   closeEventSource();
   cancelPreviewWarmup();
   clearInfoToasts();
-  saveActiveJob(jobId, 'analyze');
+  saveActiveJob(jobId, kind, renderKeys);
   state.activeJobId = jobId;
   state.isCancelling = false;
-  state.isAnalyzing = true;
+  if (kind === 'analyze') state.isAnalyzing = true;
+  else state.isExporting = true;
   els.cancelJobBtn.hidden = false;
   els.cancelJobBtn.disabled = false;
   els.cancelJobBtn.textContent = 'Отменить';
@@ -1233,36 +1367,41 @@ function attachAnalyzeJob(jobId) {
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
   state.eventSource = es;
 
-  es.addEventListener('progress', (e) => {
-    const data = safeParseJson(e.data);
-    if (!data) return;
-    showProgress({
-      stage: data.stage || 'analyze',
-      percent: data.percent ?? 0,
-      message: data.message || 'Анализ…',
-      current: data.current,
-      total: data.total,
-    });
-  });
-
-  es.addEventListener('done', (e) => {
-    const data = safeParseJson(e.data) || {};
-    const result = data.result || data;
+  const finishJobState = () => {
     closeEventSource();
     clearActiveJob();
     state.activeJobId = null;
     state.isCancelling = false;
-    state.isAnalyzing = false;
-    handleAnalyzeComplete(result);
+    if (kind === 'analyze') state.isAnalyzing = false;
+    else state.isExporting = false;
+    if (onReset) onReset();
+  };
+
+  if (onProgress) {
+    es.addEventListener('progress', (e) => {
+      const data = safeParseJson(e.data);
+      if (data) onProgress(data);
+    });
+  }
+
+  if (extraEvents) {
+    for (const [eventName, handler] of Object.entries(extraEvents)) {
+      es.addEventListener(eventName, (e) => {
+        const data = safeParseJson(e.data);
+        if (data) handler(data);
+      });
+    }
+  }
+
+  es.addEventListener('done', (e) => {
+    const data = safeParseJson(e.data) || {};
+    finishJobState();
+    onDone(data);
   });
 
   es.addEventListener('cancelled', (e) => {
     const data = safeParseJson(e.data) || {};
-    closeEventSource();
-    clearActiveJob();
-    state.activeJobId = null;
-    state.isCancelling = false;
-    state.isAnalyzing = false;
+    finishJobState();
     showProgress({
       stage: 'cancelled',
       percent: 0,
@@ -1271,23 +1410,49 @@ function attachAnalyzeJob(jobId) {
     });
     showToast('Задача отменена', 'warn');
     updateButtonsState();
+    if (onCancelled) onCancelled(data);
   });
 
   es.addEventListener('error', (e) => {
     if (e.data) {
       const data = safeParseJson(e.data);
-      const msg = data?.message || 'Ошибка анализа';
-      closeEventSource();
-      clearActiveJob();
-      state.activeJobId = null;
-      state.isCancelling = false;
-      state.isAnalyzing = false;
+      finishJobState();
+      onServerError(data);
+      updateButtonsState();
+    } else if (
+      es.readyState === EventSource.CLOSED &&
+      (kind === 'analyze' ? state.isAnalyzing : state.isExporting)
+    ) {
+      finishJobState();
       showProgress({
         stage: 'error',
         percent: 100,
-        message: msg,
+        message: 'Соединение с сервером прервано',
         status: 'error',
       });
+      updateButtonsState();
+      if (onDisconnect) onDisconnect();
+    }
+  });
+}
+
+function attachAnalyzeJob(jobId) {
+  bindJobLifecycle(jobId, 'analyze', {
+    onProgress: (data) => {
+      showProgress({
+        stage: data.stage || 'analyze',
+        percent: data.percent ?? 0,
+        message: data.message || 'Анализ…',
+        current: data.current,
+        total: data.total,
+      });
+    },
+    onDone: (data) => {
+      handleAnalyzeComplete(data.result || data);
+    },
+    onServerError: (data) => {
+      const msg = data?.message || 'Ошибка анализа';
+      showProgress({ stage: 'error', percent: 100, message: msg, status: 'error' });
       if (isNotInS3Error(msg, data?.code)) {
         showNotInS3Banner(msg);
       } else if (/429|лимит|quota|next_request_in/i.test(msg)) {
@@ -1295,206 +1460,131 @@ function attachAnalyzeJob(jobId) {
       } else {
         showToast(msg, 'err', 6000);
       }
-      updateButtonsState();
-    } else if (es.readyState === EventSource.CLOSED && state.isAnalyzing) {
-      closeEventSource();
-      clearActiveJob();
-      state.activeJobId = null;
-      state.isCancelling = false;
-      state.isAnalyzing = false;
-      showProgress({
-        stage: 'error',
-        percent: 100,
-        message: 'Соединение с сервером прервано',
-        status: 'error',
-      });
-      updateButtonsState();
-    }
+    },
   });
 }
 
-function attachExportJob(jobId, totalCount = 0) {
-  closeEventSource();
-  cancelPreviewWarmup();
-  clearInfoToasts();
-  saveActiveJob(jobId, 'export');
-  state.activeJobId = jobId;
-  state.isCancelling = false;
-  state.isExporting = true;
-  els.cancelJobBtn.hidden = false;
-  els.cancelJobBtn.disabled = false;
-  els.cancelJobBtn.textContent = 'Отменить';
-  updateButtonsState();
-
-  const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
-  state.eventSource = es;
-
-  es.addEventListener('progress', (e) => {
-    const data = safeParseJson(e.data);
-    if (!data) return;
-
-    if (data.clipId && !state.activeRenderClipIds.has(data.clipId)) {
-      state.activeRenderClipIds.add(data.clipId);
-      refreshClipCard(data.clipId);
-    }
-
-    showProgress({
-      stage: data.stage || 'export',
-      percent: data.percent ?? 0,
-      current: data.current,
-      total: data.total ?? totalCount,
-      message: data.message || 'Экспорт…',
-    });
-  });
-
-  es.addEventListener('clip_done', (e) => {
-    const data = safeParseJson(e.data);
-    if (!data || !data.clipId) return;
-    const clip = state.clips.find((c) => c.id === data.clipId);
-    if (clip) {
-      clip.exported = {
-        outputPath: data.outputPath,
-        sizeBytes: data.sizeBytes,
-        durationS: data.durationS,
-        renderMs: data.renderMs,
-        url: data.url || (data.outputPath ? `/api/output?path=${encodeURIComponent(data.outputPath)}` : ''),
+function attachExportJob(jobId, totalCount = 0, renderKeys = new Map()) {
+  const completed = new Set();
+  function recordResult(item, failed = false) {
+    const id = item.clipId || item.id;
+    if (!id || completed.has(id)) return;
+    completed.add(id);
+    state.activeRenderClipIds.delete(id);
+    const clip = getClipById(id);
+    if (!clip) return;
+    // Both live events and the final job snapshot refer to the original trim and settings.
+    const key = renderKeys.get(id);
+    if (key === renderKey(clip) && (failed || item.outputPath)) {
+      clip.exportError = failed ? String(item.message || 'Ошибка экспорта') : null;
+      clip.exported = failed ? null : {
+        renderKey: key,
+        portrait: PRESETS[state.preset]?.portrait !== false,
+        outputPath: item.outputPath,
+        sizeBytes: item.sizeBytes,
+        durationS: item.durationS,
+        renderMs: item.renderMs,
+        url: item.url || `/api/output?path=${encodeURIComponent(item.outputPath)}`,
       };
-      clip.exportError = null;
+      if (state.preview.clipId === id) {
+        els.previewModeTabs.hidden = failed;
+        if (state.preview.mode === 'exported') applyPreviewMode(clip);
+      }
+      saveSessionState();
     }
-    state.activeRenderClipIds.delete(data.clipId);
-    refreshClipCard(data.clipId);
-  });
-
-  es.addEventListener('done', (e) => {
-    const raw = safeParseJson(e.data) || {};
-    const data = raw.result || raw;
-    closeEventSource();
-    clearActiveJob();
-
+    refreshClipCard(id);
+  }
+  const clearActiveRenderCards = () => {
     const prevActive = [...state.activeRenderClipIds];
     state.activeRenderClipIds.clear();
-    state.activeJobId = null;
-    state.isCancelling = false;
-    state.isExporting = false;
     for (const id of prevActive) refreshClipCard(id);
+  };
 
-    if (data.draftDir) {
-      state.lastOutputDir = data.draftDir;
-    } else if (data.outputDir) {
-      state.lastOutputDir = data.outputDir;
-    }
+  bindJobLifecycle(jobId, 'export', {
+    renderKeys,
+    onReset: clearActiveRenderCards,
+    onProgress: (data) => {
+      if (data.clipId && !completed.has(data.clipId) && !state.activeRenderClipIds.has(data.clipId)) {
+        state.activeRenderClipIds.add(data.clipId);
+        refreshClipCard(data.clipId);
+      }
+      showProgress({
+        stage: data.stage || 'export',
+        percent: data.percent ?? 0,
+        current: data.current,
+        total: data.total ?? totalCount,
+        message: data.message || 'Экспорт…',
+      });
+    },
+    extraEvents: {
+      clip_done: (data) => recordResult(data),
+      clip_error: (data) => recordResult(data, true),
+    },
+    onDone: (raw) => {
+      const data = raw.result || raw;
+      if (data.draftDir) state.lastOutputDir = data.draftDir;
+      else if (data.outputDir) state.lastOutputDir = data.outputDir;
 
-    if (Array.isArray(data.exported)) {
-      for (const item of data.exported) {
-        const cid = item.clipId || item.id;
-        const clip = state.clips.find((c) => c.id === cid);
-        if (clip && !clip.exported && item.outputPath) {
-          clip.exported = {
-            outputPath: item.outputPath,
-            sizeBytes: item.sizeBytes,
-            durationS: item.durationS,
-            renderMs: item.renderMs,
-            url: item.url || `/api/output?path=${encodeURIComponent(item.outputPath)}`,
-          };
-          refreshClipCard(cid);
+      if (Array.isArray(data.exported)) for (const item of data.exported) recordResult(item);
+      const failures = Array.isArray(data.failed) ? data.failed : [];
+      for (const item of failures) recordResult(item, true);
+
+      const exportedCount = Array.isArray(data.exported) ? data.exported.length : totalCount;
+      const encUsed = data.encoderUsed ? ` ${data.encoderUsed}` : '';
+      const timeStr = data.totalMs ? ` за ${formatRenderTime(data.totalMs)}` : '';
+      const isCapCut = Boolean(data.draftDir);
+      const clipCount = Number(data.clipCount) || exportedCount;
+      const launch = data.capcutLaunch || null;
+      const doneMsg = failures.length
+        ? `Экспортировано ${exportedCount}, ошибок: ${failures.length}. ${data.capcutIncomplete
+          ? 'Проект не собран. Нажмите «В CapCut» повторно, готовые клипы будут использованы.'
+          : failures[0].message || ''}`
+        : isCapCut
+        ? data.registeredInCapCut !== false
+          ? launch?.launched
+            ? `Проект CapCut «${data.draftName || 'Draft'}» готов (${clipCount} клип.) — CapCut запущен, проект первый в списке.`
+            : launch?.alreadyRunning
+              ? `Проект CapCut «${data.draftName || 'Draft'}» готов (${clipCount} клип.). CapCut уже открыт — перезапустите его, чтобы проект появился.`
+              : `Проект CapCut «${data.draftName || 'Draft'}» готов (${clipCount} клип.). Перезапустите CapCut, если он открыт.`
+          : `Папка CapCut и .edl «${data.draftName || 'Draft'}» готовы. ${data.registrationWarning || 'Проект не добавлен в список CapCut.'}`
+        : `Экспортировано ${exportedCount} ${pluralRu(exportedCount, 'клип', 'клипа', 'клипов')}${timeStr}${encUsed}`;
+
+      showProgress({
+        stage: failures.length ? 'error' : 'done',
+        percent: 100,
+        current: isCapCut ? clipCount : exportedCount + failures.length,
+        total: data.total || totalCount || clipCount,
+        message: doneMsg,
+        status: failures.length ? 'error' : 'done',
+      });
+
+      const toastKind = failures.length && !exportedCount ? 'err'
+        : failures.length || (isCapCut && (launch?.alreadyRunning || data.registeredInCapCut === false)) ? 'warn' : 'ok';
+      showToast(doneMsg, toastKind, isCapCut ? 7000 : 4500);
+      renderFilterBar();
+      updateButtonsState();
+      saveSessionState();
+      clearProgressHideTimer();
+      state.progressHideTimer = setTimeout(() => {
+        state.progressHideTimer = null;
+        if (!state.isAnalyzing && !state.isExporting && els.progressPanel.classList.contains('is-done')) {
+          els.progressPanel.hidden = true;
         }
-      }
-    }
-
-    const exportedCount = Array.isArray(data.exported) ? data.exported.length : totalCount;
-    const encUsed = data.encoderUsed ? ` ${data.encoderUsed}` : '';
-    const timeStr = data.totalMs ? ` за ${formatRenderTime(data.totalMs)}` : '';
-    const isCapCut = Boolean(data.draftDir);
-    const clipCount = Number(data.clipCount) || exportedCount;
-    const launch = data.capcutLaunch || null;
-    const doneMsg = isCapCut
-      ? data.registeredInCapCut !== false
-        ? launch?.launched
-          ? `Проект CapCut «${data.draftName || 'Draft'}» готов (${clipCount} клип.) — CapCut запущен, проект первый в списке.`
-          : launch?.alreadyRunning
-            ? `Проект CapCut «${data.draftName || 'Draft'}» готов (${clipCount} клип.). CapCut уже открыт — перезапустите его, чтобы проект появился.`
-            : `Проект CapCut «${data.draftName || 'Draft'}» готов (${clipCount} клип.). Перезапустите CapCut, если он открыт.`
-        : `Папка CapCut и .edl «${data.draftName || 'Draft'}» готовы (${clipCount} клип.)`
-      : `Экспортировано ${exportedCount} ${pluralRu(exportedCount, 'клип', 'клипа', 'клипов')}${timeStr}${encUsed}`;
-
-    showProgress({
-      stage: 'done',
-      percent: 100,
-      current: isCapCut ? clipCount : exportedCount,
-      total: totalCount || clipCount,
-      message: doneMsg,
-      status: 'done',
-    });
-
-    const toastKind = isCapCut && launch?.alreadyRunning ? 'warn' : 'ok';
-    showToast(doneMsg, toastKind, isCapCut ? 7000 : 4500);
-    updateButtonsState();
-    saveSessionState();
-    setTimeout(() => {
-      if (!state.isAnalyzing && !state.isExporting && els.progressPanel.classList.contains('is-done')) {
-        els.progressPanel.hidden = true;
-      }
-    }, 4000);
-  });
-
-  es.addEventListener('cancelled', (e) => {
-    const data = safeParseJson(e.data) || {};
-    closeEventSource();
-    clearActiveJob();
-
-    const prevActive = [...state.activeRenderClipIds];
-    state.activeRenderClipIds.clear();
-    state.activeJobId = null;
-    state.isCancelling = false;
-    state.isExporting = false;
-    for (const id of prevActive) refreshClipCard(id);
-
-    showProgress({
-      stage: 'cancelled',
-      percent: 0,
-      message: data.message || 'Задача отменена пользователем',
-      status: 'cancelled',
-    });
-    showToast('Задача отменена', 'warn');
-    updateButtonsState();
-    saveSessionState();
-  });
-
-  es.addEventListener('error', (e) => {
-    if (e.data) {
-      const data = safeParseJson(e.data);
-      closeEventSource();
-      clearActiveJob();
-      const prevActive = [...state.activeRenderClipIds];
-      state.activeRenderClipIds.clear();
-      state.activeJobId = null;
-      state.isCancelling = false;
-      state.isExporting = false;
-      for (const id of prevActive) refreshClipCard(id);
-      showProgress({
-        stage: 'error',
-        percent: 100,
-        message: data?.message || 'Ошибка экспорта',
-        status: 'error',
-      });
-      showToast(data?.message || 'Ошибка экспорта клипов', 'err', 6000);
-      updateButtonsState();
-    } else if (es.readyState === EventSource.CLOSED && state.isExporting) {
-      closeEventSource();
-      clearActiveJob();
-      state.activeRenderClipIds.clear();
-      state.activeJobId = null;
-      state.isCancelling = false;
-      state.isExporting = false;
-      renderClipsGrid();
-      showProgress({
-        stage: 'error',
-        percent: 100,
-        message: 'Соединение с сервером прервано',
-        status: 'error',
-      });
-      updateButtonsState();
-    }
+      }, 4000);
+    },
+    onCancelled: () => {
+      renderFilterBar();
+      saveSessionState();
+    },
+    onServerError: (data) => {
+      const msg = data?.message || 'Ошибка экспорта';
+      showProgress({ stage: 'error', percent: 100, message: msg, status: 'error' });
+      showToast(msg, 'err', 6000);
+      renderFilterBar();
+    },
+    onDisconnect: () => {
+      renderFilterBar();
+    },
   });
 }
 
@@ -1515,9 +1605,11 @@ async function resumeActiveJobIfAny() {
     if (saved.type === 'analyze') {
       attachAnalyzeJob(saved.jobId);
     } else {
-      attachExportJob(saved.jobId, job.total || state.clips.filter((c) => c.selected).length);
+      const keys = new Map(Array.isArray(saved.renderKeys) ? saved.renderKeys.filter(Array.isArray) : []);
+      attachExportJob(saved.jobId, job.total || keys.size, keys);
     }
-  } catch {
+  } catch (err) {
+    console.debug('[resumeActiveJobIfAny]', err.name);
     clearActiveJob();
   }
 }
@@ -1535,7 +1627,6 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
 
   // Direct Twitch Clip download & load into grid for instant 9:16 export
   if (isTwitchClipUrl(videoPath)) {
-    state.videoPath = videoPath;
     addRecentSource(videoPath);
     saveLocalPrefs();
     hideApiBanner();
@@ -1549,11 +1640,6 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
         body: JSON.stringify({ url: videoPath }),
       });
       if (resp?.result) {
-        // Keep the original Twitch Clip URL visible in the input while binding state.videoPath to local MP4
-        state.displaySource = resp.result.twitchMeta?.canonicalUrl || videoPath;
-        state.videoPath = resp.result.videoPath;
-        els.videoPathInput.value = state.displaySource;
-        updateTwitchBadge();
         handleAnalyzeComplete(resp.result);
         showProgress({
           stage: 'done',
@@ -1575,7 +1661,6 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
     return;
   }
 
-  state.videoPath = videoPath;
   state.mergeGapS = readNumber(els.mergeGapInput, 9, 1, 30);
   addRecentSource(videoPath);
   saveLocalPrefs();
@@ -1629,78 +1714,101 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
   }
 }
 
+function buildThumbUrl(videoPath, vodEventS) {
+  return `/api/thumb?videoPath=${encodeURIComponent(videoPath)}&t=${encodeURIComponent(
+    Number(vodEventS || 0).toFixed(1),
+  )}&w=480`;
+}
+
+function rebuildClipIndex() {
+  const map = new Map();
+  for (const c of state.clips) {
+    if (c && c.id != null) map.set(c.id, c);
+  }
+  state.clipById = map;
+}
+
+function getClipById(clipId) {
+  return state.clipById.get(clipId) || null;
+}
+
+function normalizeClip(c, m, isFullClip = false) {
+  const vodEventS =
+    typeof c.vodEventS === 'number'
+      ? c.vodEventS
+      : typeof c.vodStartS === 'number'
+        ? c.vodStartS + state.prePadS
+        : 0;
+  const lastEvent = c.vodLastEventS ?? c.victims?.at(-1)?.vodEventS;
+  const spanS = Number.isFinite(lastEvent)
+    ? Math.max(0, lastEvent - vodEventS)
+    : Math.max(0, (c.endGameTimeS - c.gameTimeS) || 0);
+  const vodStartS = isFullClip
+    ? Math.max(0, Number(c.vodStartS) || 0)
+    : Math.max(0, vodEventS - state.prePadS);
+  const rawEnd = isFullClip
+    ? Number(c.vodEndS) || state.videoDurationS || 30
+    : vodEventS + spanS + state.postPadS;
+  const vodEndS = state.videoDurationS > 0 ? Math.min(state.videoDurationS, rawEnd) : rawEnd;
+
+  return {
+    ...c,
+    matchId: c.matchId ?? m.matchId,
+    heroName: m.heroName || `Hero #${m.heroId ?? '?'}`,
+    onsetCalibrated: Boolean(c.onsetCalibrated || m.onsetCalibrated),
+    vodEventS,
+    spanS,
+    vodStartS: round1(vodStartS),
+    vodEndS: round1(Math.max(vodStartS + 1, vodEndS)),
+    selected: c.selected !== false,
+    thumbUrl: c.thumbUrl || buildThumbUrl(state.videoPath, vodEventS),
+    exported: null,
+    exportError: null,
+  };
+}
+
 function handleAnalyzeComplete(result) {
   state.analyzeResult = result;
+  resetPreviewSession();
   state.lastMergeGapS = state.mergeGapS;
   state.videoDurationS = Number(result.durationS) || 0;
   if (result.videoPath) {
     state.videoPath = result.videoPath;
     if (result.sourceType === 'twitch_clip') {
-      const clipUrl = result.twitchMeta?.canonicalUrl || state.displaySource || els.videoPathInput.value.trim();
+      const clipUrl = result.twitchMeta?.canonicalUrl || els.videoPathInput.value.trim();
       if (isTwitchClipUrl(clipUrl)) {
         state.displaySource = clipUrl;
         els.videoPathInput.value = clipUrl;
       }
-      updateTwitchBadge();
     } else {
       state.displaySource = '';
       els.videoPathInput.value = result.videoPath;
     }
   }
+  updateTwitchBadge();
   syncSourceModeUI();
 
   const matches = Array.isArray(result.matches) ? result.matches : [];
-  state.matches = matches;
   state.activeMatchId = 'all';
+  resetFiltersState();
+  state.lastSelectedAnchorId = null;
+  state.lastSelectionSnapshot = null;
 
   const flatClips = [];
+  const slimMatches = [];
   for (const m of matches) {
     const mClips = Array.isArray(m.clips) ? m.clips : [];
     for (const c of mClips) {
-      const vodEventS =
-        typeof c.vodEventS === 'number'
-          ? c.vodEventS
-          : typeof c.vodStartS === 'number'
-            ? c.vodStartS + 6
-            : 0;
-      const spanS =
-        typeof c.endGameTimeS === 'number' && typeof c.gameTimeS === 'number'
-          ? Math.max(0, c.endGameTimeS - c.gameTimeS)
-          : 0;
-
-      const isFullClip =
-        result.sourceType === 'twitch_clip' || c.multiLabel === 'CLIP';
-      // Preserve exact [0..durationS] bounds for imported Twitch clips; apply pre/post padding to kills
-      const vodStartS = isFullClip
-        ? Math.max(0, Number(c.vodStartS) || 0)
-        : Math.max(0, vodEventS - state.prePadS);
-      const rawEnd = isFullClip
-        ? Number(c.vodEndS) || state.videoDurationS || 30
-        : vodEventS + spanS + state.postPadS;
-      const vodEndS =
-        state.videoDurationS > 0 ? Math.min(state.videoDurationS, rawEnd) : rawEnd;
-
-      flatClips.push({
-        ...c,
-        matchId: c.matchId ?? m.matchId,
-        heroName: m.heroName || `Hero #${m.heroId ?? '?'}`,
-        vodEventS,
-        spanS,
-        vodStartS: round1(vodStartS),
-        vodEndS: round1(Math.max(vodStartS + 1, vodEndS)),
-        selected: c.selected !== false,
-        thumbUrl:
-          c.thumbUrl ||
-          `/api/thumb?videoPath=${encodeURIComponent(state.videoPath)}&t=${encodeURIComponent(
-            vodEventS.toFixed(1),
-          )}&w=480`,
-        exported: null, // { outputPath, sizeBytes, durationS, renderMs, url }
-        exportError: null,
-      });
+      const isFullClip = isClipMode() || isImportedClip(c);
+      flatClips.push(normalizeClip(c, m, isFullClip));
     }
+    // Drop nested clips copy from RAM once flattened into state.clips
+    slimMatches.push({ ...m, clips: [] });
   }
 
+  state.matches = slimMatches;
   state.clips = flatClips;
+  rebuildClipIndex();
 
   if (result.warning) {
     showApiBanner({
@@ -1716,7 +1824,6 @@ function handleAnalyzeComplete(result) {
   renderVodMeta(result);
   renderMatchTabs();
   renderClipsGrid();
-  updateButtonsState();
   updateExportBar();
   saveSessionState();
 
@@ -1763,7 +1870,6 @@ function updateTwitchBadge() {
   els.sourceKindPill.classList.toggle('is-local', !isTw);
   els.sourceKindText.textContent = isClip ? 'TWITCH CLIP' : isTw ? 'TWITCH VOD' : 'ЛОКАЛЬНО';
   if (btnSpan) btnSpan.textContent = isClip ? 'Скачать клип' : 'Найти киллы';
-  syncSourceModeUI();
 }
 
 function renderVodMeta(r) {
@@ -1771,51 +1877,52 @@ function renderVodMeta(r) {
     els.vodMetaStrip.hidden = true;
     return;
   }
-  const parts = [];
+  const rows = [];
+
   if (r.sourceType === 'twitch' || r.sourceType === 'twitch_clip') {
-    const label = r.sourceType === 'twitch_clip' ? 'TWITCH CLIP' : 'TWITCH VOD';
-    const titleLbl = r.sourceType === 'twitch_clip' ? 'Клип' : 'Стрим';
-    parts.push(`<span class="twitch-pill"><span class="twitch-dot" aria-hidden="true"></span><span>${label}</span></span>`);
-    if (r.twitchMeta?.channelName) {
-      parts.push(`<span class="meta-item">Канал: <strong>${escapeHtml(r.twitchMeta.channelName)}</strong></span>`);
+    const ch = r.twitchMeta?.channelName
+      ? `<strong class="meta-channel">${escapeHtml(r.twitchMeta.channelName)}</strong>`
+      : '';
+    const rawQ = String(r.twitchMeta?.qualityLabel || '').replace(/\s*\([^)]*\)\s*/g, '').trim();
+    const q = rawQ ? `<span class="meta-dim meta-qual mono">${escapeHtml(rawQ)}</span>` : '';
+    if (ch || q) {
+      rows.push(`<div class="meta-row-top">${ch}${q}</div>`);
     }
     if (r.twitchMeta?.title) {
-      parts.push(`<span class="meta-item">${titleLbl}: <strong>${escapeHtml(r.twitchMeta.title)}</strong></span>`);
-    }
-    if (r.twitchMeta?.qualityLabel) {
-      parts.push(`<span class="meta-item">Поток: <strong class="mono">${escapeHtml(r.twitchMeta.qualityLabel)}</strong></span>`);
+      rows.push(`<div class="meta-title-line" title="${escapeHtml(r.twitchMeta.title)}">${escapeHtml(r.twitchMeta.title)}</div>`);
     }
   }
-  if (r.width && r.height) {
-    parts.push(`<span class="meta-item">Видео: <strong class="mono">${r.width}×${r.height}</strong></span>`);
+
+  const tech = [];
+  if (r.width && r.height) tech.push(`${r.width}×${r.height}`);
+  if (r.fps) tech.push(`${Math.round(r.fps)} FPS`);
+  if (r.durationS) tech.push(formatClock(r.durationS));
+  if (tech.length) {
+    rows.push(`<div class="meta-tech-line mono">${tech.join(' / ')}</div>`);
   }
-  if (r.fps) {
-    parts.push(`<span class="meta-item">FPS: <strong class="mono">${Math.round(r.fps)}</strong></span>`);
-  }
-  if (r.durationS) {
-    parts.push(`<span class="meta-item">Длина: <strong class="mono">${formatClock(r.durationS)}</strong></span>`);
-  }
+
   const hasRoster = state.matches.some((m) => Array.isArray(m.roster) && m.roster.length > 0);
   if (r.sourceType !== 'twitch_clip' && (r.detectedSteamId3 || r.detectedName)) {
     const idPart = r.detectedSteamId3 ? ` (${escapeHtml(r.detectedSteamId3)})` : '';
     const playerText = r.detectedName
       ? `${escapeHtml(r.detectedName)}${idPart}`
       : escapeHtml(r.detectedSteamId3);
+    const methodLbl = r.detectionMethod ? DETECTION_LABELS[r.detectionMethod] || r.detectionMethod : '';
+    const badgeHtml = methodLbl ? `<span class="meta-method-pill">${escapeHtml(methodLbl)}</span>` : '';
     if (hasRoster) {
-      parts.push(
-        `<button type="button" class="meta-player-btn" id="switchPlayerBtn" title="Нажмите, чтобы сменить игрока из состава матча (без запросов к API)">Игрок: <strong>${playerText}</strong> <span aria-hidden="true">▾</span></button>`,
+      rows.push(
+        `<div class="meta-player-row"><button type="button" class="meta-player-btn" id="switchPlayerBtn" title="Нажмите, чтобы сменить игрока из состава матча (без запросов к API)"><span class="meta-player-text">${escapeHtml(r.detectedName || r.detectedSteamId3)}${r.detectedName && r.detectedSteamId3 ? ` <span class="meta-dim mono">${escapeHtml(r.detectedSteamId3)}</span>` : ''}</span><span aria-hidden="true">▾</span></button>${badgeHtml}</div>`,
       );
     } else {
-      parts.push(`<span class="meta-item">Игрок: <strong>${playerText}</strong></span>`);
+      rows.push(`<div class="meta-player-row"><span class="meta-item"><strong>${playerText}</strong></span>${badgeHtml}</div>`);
     }
-  }
-  if (r.detectionMethod) {
-    const lbl = DETECTION_LABELS[r.detectionMethod] || r.detectionMethod;
-    parts.push(`<span class="meta-badge is-ok">${escapeHtml(lbl)}</span>`);
+  } else if (r.detectionMethod) {
+    const methodLbl = DETECTION_LABELS[r.detectionMethod] || r.detectionMethod;
+    rows.push(`<div class="meta-player-row"><span class="meta-method-pill">${escapeHtml(methodLbl)}</span></div>`);
   }
 
-  els.vodMetaStrip.innerHTML = parts.join('');
-  els.vodMetaStrip.hidden = parts.length === 0;
+  els.vodMetaStrip.innerHTML = rows.join('');
+  els.vodMetaStrip.hidden = rows.length === 0;
 }
 
 // Match Tabs
@@ -1858,42 +1965,207 @@ function renderMatchTabs() {
   els.matchTabs.innerHTML = html;
 }
 
+const PENALTY_TAGS = new Set(['Размен', 'Затяжной']);
+const BONUS_TAGS = new Set(['Мид-босс', 'Мид-босс ±35 с', 'Способность', 'Ваншот', 'Бёрст', 'Мили', 'Хедшот', 'Дальний']);
+
+function getClipScore(clip) {
+  if (!clip || isImportedClip(clip)) return NaN;
+  const raw = clip.score;
+  if (raw === null || raw === undefined || raw === '') return NaN;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : NaN;
+}
+
 function getScoreTierClass(score) {
-  if (score >= 75) return 'is-hot';
-  if (score >= 55) return 'is-good';
+  if (score >= 50) return 'is-top';
+  if (score >= 36) return 'is-good';
+  if (score >= 22) return 'is-mid';
   return 'is-low';
 }
 
-function formatScoreTooltip(clip) {
-  if (Array.isArray(clip.scoreReasons) && clip.scoreReasons.length > 0) {
-    return clip.scoreReasons
-      .map((r) => `${r.label}: ${r.pts >= 0 ? '+' : ''}${r.pts}`)
-      .join('\n');
-  }
-  return Number.isFinite(clip.score) ? `Оценка: ${clip.score}` : '';
+function getScoreTierLabel(score) {
+  if (score >= 50) return 'Топ';
+  if (score >= 36) return 'Хороший';
+  if (score >= 22) return 'Средний';
+  return 'Слабый';
 }
 
-function getVisibleClips() {
-  const base =
-    state.activeMatchId === 'all'
-      ? state.clips.slice()
-      : state.clips.filter((c) => String(c.matchId) === state.activeMatchId);
+function getClipTagClass(tag) {
+  if (PENALTY_TAGS.has(tag)) return 'clip-tag is-penalty';
+  if (BONUS_TAGS.has(tag)) return 'clip-tag is-bonus';
+  return 'clip-tag';
+}
+
+function formatScoreTooltip(clip) {
+  const s = getClipScore(clip);
+  const header = Number.isFinite(s)
+    ? `Оценка: ${Math.round(s)}/100 (${getScoreTierLabel(s)})`
+    : '';
+  if (Array.isArray(clip.scoreReasons) && clip.scoreReasons.length > 0) {
+    const lines = clip.scoreReasons.map(
+      (r) => `${r.label}: ${r.pts >= 0 ? '+' : ''}${r.pts}`,
+    );
+    return header ? `${header}\n${lines.join('\n')}` : lines.join('\n');
+  }
+  return header;
+}
+
+function compareClipsByScore(a, b) {
+  const sa = getClipScore(a);
+  const sb = getClipScore(b);
+  const fa = Number.isFinite(sa) ? sa : -1;
+  const fb = Number.isFinite(sb) ? sb : -1;
+  if (fb !== fa) return fb - fa;
+  const ka = Number(a.killCount) || 1;
+  const kb = Number(b.killCount) || 1;
+  if (kb !== ka) return kb - ka;
+  return (Number(a.vodEventS ?? a.vodStartS) || 0) - (Number(b.vodEventS ?? b.vodStartS) || 0);
+}
+
+function hasAnyMissingScores(clips) {
+  if (isClipMode() || !Array.isArray(clips) || clips.length === 0) return false;
+  return clips.some((c) => !isImportedClip(c) && !Number.isFinite(getClipScore(c)));
+}
+
+function resetFiltersState() {
+  state.scoreFilter = 'all';
+  state.onlyMulti = false;
+  state.hideTrades = false;
+  state.onlySelected = false;
+}
+
+function hasActiveFilters() {
+  return state.scoreFilter !== 'all' || state.onlyMulti || state.hideTrades || state.onlySelected;
+}
+
+function isTradeClip(c) {
+  return Array.isArray(c.tags) && c.tags.includes('Размен');
+}
+
+function isMultiClip(c) {
+  return (Number(c.killCount) || 1) >= 2;
+}
+
+function clipMatchesScore(c, scoreFilter) {
+  if (!scoreFilter || scoreFilter === 'all') return true;
+  const s = getClipScore(c);
+  if (!Number.isFinite(s)) return false;
+  if (scoreFilter === 'top') return s >= 50;
+  if (scoreFilter === 'good') return s >= 36;
+  return true;
+}
+
+function getMatchClips() {
+  return state.activeMatchId === 'all'
+    ? state.clips
+    : state.clips.filter((c) => String(c.matchId) === state.activeMatchId);
+}
+
+function getVisibleClips({ sorted = true } = {}) {
+  const matchClips = getMatchClips();
+  const base = isClipMode()
+    ? matchClips.slice()
+    : matchClips.filter(
+        (c) =>
+          clipMatchesScore(c, state.scoreFilter) &&
+          (!state.onlyMulti || isMultiClip(c)) &&
+          (!state.hideTrades || !isTradeClip(c)) &&
+          (!state.onlySelected || Boolean(c.selected)),
+      );
+  if (!sorted) return base;
   if (state.sortMode === 'score' && !isClipMode()) {
-    base.sort((a, b) => {
-      const sa = Number.isFinite(a.score) ? a.score : -1;
-      const sb = Number.isFinite(b.score) ? b.score : -1;
-      if (sb !== sa) return sb - sa;
-      return (Number(a.vodStartS) || 0) - (Number(b.vodStartS) || 0);
-    });
+    base.sort(compareClipsByScore);
   } else {
-    base.sort((a, b) => (Number(a.vodStartS) || 0) - (Number(b.vodStartS) || 0));
+    base.sort((a, b) => (Number(a.vodEventS ?? a.vodStartS) || 0) - (Number(b.vodEventS ?? b.vodStartS) || 0));
   }
   return base;
 }
 
+function renderFilterBar() {
+  const errorCount = state.clips.reduce((n, c) => n + (c.exportError ? 1 : 0), 0);
+  els.retryErrorsBtn.hidden = errorCount === 0;
+  if (errorCount) els.retryErrorsBtn.textContent = `Повторить ошибки (${errorCount})`;
+  if (!els.clipsFilterBar) return;
+  const show = state.clips.length > 0 && !isClipMode();
+  els.clipsFilterBar.hidden = !show;
+  if (!show) return;
+
+  const matchClips = getMatchClips();
+  const scoreCounts = { all: 0, good: 0, top: 0 };
+  let multiCount = 0;
+  let tradeCount = 0;
+  let selectedCount = 0;
+
+  for (const c of matchClips) {
+    const tr = isTradeClip(c);
+    const mu = isMultiClip(c);
+    const se = Boolean(c.selected);
+    const scOk = clipMatchesScore(c, state.scoreFilter);
+    if (tr) tradeCount++;
+
+    // Score segment counts reflect active toggles (multi / no-trade / selected)
+    if ((!state.onlyMulti || mu) && (!state.hideTrades || !tr) && (!state.onlySelected || se)) {
+      scoreCounts.all++;
+      if (clipMatchesScore(c, 'good')) scoreCounts.good++;
+      if (clipMatchesScore(c, 'top')) scoreCounts.top++;
+    }
+    // Toggle counts reflect current score filter + the other active toggles
+    if (scOk && (!state.hideTrades || !tr) && (!state.onlySelected || se) && mu) {
+      multiCount++;
+    }
+    if (scOk && (!state.onlyMulti || mu) && (!state.hideTrades || !tr) && se) {
+      selectedCount++;
+    }
+  }
+
+  els.filterChips.querySelectorAll('.seg-btn').forEach((btn) => {
+    const f = btn.dataset.filter;
+    const active = f === state.scoreFilter;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-checked', String(active));
+    const badge = btn.querySelector('.filter-count');
+    if (badge && Object.prototype.hasOwnProperty.call(scoreCounts, f)) {
+      badge.textContent = String(scoreCounts[f]);
+    }
+  });
+
+  if (els.onlyMultiToggle) {
+    els.onlyMultiToggle.classList.toggle('is-active', state.onlyMulti);
+    els.onlyMultiToggle.setAttribute('aria-pressed', String(state.onlyMulti));
+  }
+  if (els.onlyMultiCount) {
+    els.onlyMultiCount.textContent = String(multiCount);
+  }
+
+  if (els.hideTradesToggle) {
+    els.hideTradesToggle.classList.toggle('is-active', state.hideTrades);
+    els.hideTradesToggle.setAttribute('aria-pressed', String(state.hideTrades));
+    els.hideTradesToggle.title =
+      tradeCount > 0
+        ? `Скрыть клипы с тегом Размен (${tradeCount})`
+        : 'Скрыть клипы с тегом Размен';
+  }
+
+  if (els.onlySelectedToggle) {
+    els.onlySelectedToggle.classList.toggle('is-active', state.onlySelected);
+    els.onlySelectedToggle.setAttribute('aria-pressed', String(state.onlySelected));
+  }
+  if (els.onlySelectedCount) {
+    els.onlySelectedCount.textContent = String(selectedCount);
+  }
+
+}
+
 // Clips Grid rendering
-function renderClipsGrid() {
+function renderFilteredClips() {
   const visible = getVisibleClips();
+  renderClipsGrid(visible);
+  updateExportBar(visible);
+}
+
+function renderClipsGrid(precomputedVisible = null) {
+  const visible = Array.isArray(precomputedVisible) ? precomputedVisible : getVisibleClips();
+  if (!visible.length) els.clipsGrid.replaceChildren();
 
   if (state.clips.length === 0) {
     els.clipsGrid.hidden = true;
@@ -1901,16 +2173,26 @@ function renderClipsGrid() {
     els.emptyTitle.textContent = 'Клипы ещё не найдены';
     els.emptyDesc.textContent =
       'Выберите запись стрима выше, при необходимости укажите Steam ID3 или Match ID, и нажмите «Найти киллы».';
+    if (els.emptyResetFilterBtn) els.emptyResetFilterBtn.hidden = true;
     return;
   }
 
   if (visible.length === 0) {
     els.clipsGrid.hidden = true;
     els.emptyState.hidden = false;
-    els.emptyTitle.textContent = 'В этом матче нет клипов';
-    els.emptyDesc.textContent = 'Выберите другую вкладку или «Все матчи».';
+    const hasFilter = hasActiveFilters() && !isClipMode();
+    if (hasFilter) {
+      els.emptyTitle.textContent = 'По этому фильтру клипов нет';
+      els.emptyDesc.textContent = 'Измените комбинацию фильтров или сбросьте их на «Все».';
+    } else {
+      els.emptyTitle.textContent = 'В этом матче нет клипов';
+      els.emptyDesc.textContent = 'Выберите другую вкладку или «Все матчи».';
+    }
+    if (els.emptyResetFilterBtn) els.emptyResetFilterBtn.hidden = !hasFilter;
     return;
   }
+
+  if (els.emptyResetFilterBtn) els.emptyResetFilterBtn.hidden = true;
 
   els.emptyState.hidden = true;
   els.clipsGrid.hidden = false;
@@ -1928,7 +2210,7 @@ function buildClipCardHtml(c, showMatchInfo, index = 99) {
   const multiClass = getMultiClass(c.killCount, c.multiLabel);
   const multiText = getMultiBadgeText(c);
   const isRendering = state.activeRenderClipIds.has(c.id);
-  const isExported = Boolean(c.exported);
+  const isExported = hasCurrentRender(c);
 
   const classes = ['clip-card'];
   if (c.selected) classes.push('is-selected');
@@ -1937,56 +2219,53 @@ function buildClipCardHtml(c, showMatchInfo, index = 99) {
   if (isExported) classes.push('is-exported');
 
   let statusBadgeHtml = '';
-  if (c.exported) {
-    const rt = c.exported.renderMs ? ` · ${formatRenderTime(c.exported.renderMs)}` : '';
-    statusBadgeHtml = `<span class="badge-done" title="${escapeHtml(c.exported.outputPath || '')}">Готово${rt}</span>`;
+  if (isExported) {
+    const rt = c.exported.renderMs ? ` (${formatRenderTime(c.exported.renderMs)})` : '';
+    statusBadgeHtml = `<button type="button" class="badge-done-inline" data-action="preview-exported" data-clip-id="${escapeHtml(c.id)}" title="Воспроизвести готовый клип${rt}">✓ Готово</button>`;
   } else if (c.exportError) {
     statusBadgeHtml = `<span class="badge-err" title="${escapeHtml(c.exportError)}">Ошибка</span>`;
   }
 
-  const isClipItem = c.multiLabel === 'CLIP' || c.matchId === 'clip';
-  const victimCount = Array.isArray(c.victims) ? c.victims.length : c.killCount || 1;
-  const victimsText =
-    victimCount > 1 ? `${victimCount} ${pluralRu(victimCount, 'убийство', 'убийства', 'убийств')}` : '1 убийство';
-  const metaLeft = isClipItem
-    ? `<strong>${escapeHtml(c.heroName || 'Twitch Clip')}</strong> · Клип Twitch`
-    : showMatchInfo
-      ? `<strong>${escapeHtml(c.heroName)}</strong> · #${escapeHtml(c.matchId)} · ${victimsText}`
-      : `${victimsText} · #${escapeHtml(c.matchId)}`;
+  const isClipItem = isImportedClip(c);
+  const scoreVal = getClipScore(c);
+  const hasScore = !isClipItem && Number.isFinite(scoreVal);
+  const tierClass = hasScore ? getScoreTierClass(scoreVal) : '';
+  const hasTradeTag = Array.isArray(c.tags) && c.tags.includes('Размен');
+  if (hasScore) {
+    if (tierClass === 'is-top') classes.push('is-tier-top');
+    else if (tierClass === 'is-good') classes.push('is-tier-good');
+  }
 
-  const hasScore = !isClipItem && Number.isFinite(c.score);
-  const scoreBadgeHtml = hasScore
-    ? `<span class="score-pill ${getScoreTierClass(c.score)}" title="${escapeHtml(formatScoreTooltip(c))}">${Math.round(c.score)}</span>`
+  const metaLeft = isClipItem
+    ? `<strong>${escapeHtml(c.heroName || 'Twitch Clip')}</strong>`
+    : showMatchInfo
+      ? `<strong>${escapeHtml(c.heroName)}</strong> <span class="meta-dim mono">#${escapeHtml(c.matchId)}</span>`
+      : `<strong>#${escapeHtml(c.matchId)}</strong>`;
+
+  const scoreNumHtml = hasScore
+    ? `<span class="score-num ${tierClass}${hasTradeTag ? ' is-trade' : ''}" title="${escapeHtml(formatScoreTooltip(c))}">${Math.round(scoreVal)}</span>`
     : '';
   const visibleTags = !isClipItem && Array.isArray(c.tags) ? c.tags.filter(Boolean).slice(0, 2) : [];
-  const tagsRowHtml = visibleTags.length
-    ? `<div class="clip-tags-row">${visibleTags.map((t) => `<span class="clip-tag">${escapeHtml(t)}</span>`).join('')}</div>`
-    : '';
+  const tagsHtml = visibleTags.map((t) => `<span class="${getClipTagClass(t)}">${escapeHtml(t)}</span>`).join('');
+  const clockStr = escapeHtml(c.gameClock || formatClock(c.gameTimeS || 0));
 
   return `
-    <article class="${classes.join(' ')}" data-clip-id="${escapeHtml(c.id)}">
+    <article class="${classes.join(' ')}" data-clip-id="${escapeHtml(c.id)}" data-index="${index}">
       <div class="clip-thumb-wrap" data-action="preview" data-clip-id="${escapeHtml(c.id)}">
         <img
           class="clip-thumb-img"
           src="${escapeHtml(c.thumbUrl)}"
-          alt="Килл ${escapeHtml(c.gameClock || '')}"
+          alt="Килл ${clockStr}"
           ${loadingAttrs}
         />
-        <div class="clip-thumb-fallback" hidden>${escapeHtml(c.gameClock || 'Превью')}</div>
-        <div class="clip-scrim-top"></div>
+        <div class="clip-thumb-fallback" hidden>${clockStr || 'Превью'}</div>
         <div class="clip-scrim-bottom"></div>
 
-        <label class="clip-check-label" data-stop-preview="1">
-          <input type="checkbox" class="clip-checkbox" data-action="toggle-select" data-clip-id="${escapeHtml(c.id)}" ${c.selected ? 'checked' : ''} aria-label="Включить клип ${escapeHtml(c.gameClock || '')}" />
+        <label class="clip-check-label" data-stop-preview="1" title="Shift+клик — выделить диапазон">
+          <input type="checkbox" class="clip-checkbox" data-action="toggle-select" data-clip-id="${escapeHtml(c.id)}" ${c.selected ? 'checked' : ''} title="Shift+клик — выделить диапазон" aria-label="Включить клип ${clockStr}" />
         </label>
 
-        <div class="clip-badges-top-left">
-          <span class="badge-multi ${multiClass}">${escapeHtml(multiText)}</span>
-          ${scoreBadgeHtml}
-        </div>
         <span class="badge-duration">${formatDurationShort(dur)}</span>
-        <span class="badge-clock">${escapeHtml(c.gameClock || formatClock(c.gameTimeS || 0))}</span>
-        <span class="badge-vod-ts">${formatClock(c.vodEventS ?? c.vodStartS)}</span>
 
         ${
           isRendering
@@ -1998,27 +2277,29 @@ function buildClipCardHtml(c, showMatchInfo, index = 99) {
       <div class="clip-body">
         <div class="clip-meta-row">
           <span class="clip-meta-left">${metaLeft}</span>
-          ${statusBadgeHtml}
+          ${scoreNumHtml}
         </div>
-        ${tagsRowHtml}
+
+        <div class="clip-sub-row">
+          <span class="badge-multi-inline ${multiClass}">${escapeHtml(multiText)}</span>
+          <span class="clip-clock-inline">${clockStr}</span>
+          ${statusBadgeHtml}
+          ${tagsHtml}
+        </div>
 
         <div class="clip-trim-row">
-          <div class="trim-box">
-            <span class="trim-box-label">Старт</span>
-            <div class="trim-box-controls">
-              <button type="button" class="btn btn-nudge" data-action="trim" data-clip-id="${escapeHtml(c.id)}" data-field="start" data-delta="-1" title="Начать на 1 сек раньше">−1с</button>
-              <span class="trim-box-val">${formatClock(c.vodStartS)}</span>
-              <button type="button" class="btn btn-nudge" data-action="trim" data-clip-id="${escapeHtml(c.id)}" data-field="start" data-delta="1" title="Начать на 1 сек позже">+1с</button>
-            </div>
+          <div class="trim-inline">
+            <span class="trim-inline-label">Старт</span>
+            <button type="button" class="btn btn-nudge" data-action="trim" data-clip-id="${escapeHtml(c.id)}" data-field="start" data-delta="-1" title="Начать на 1 сек раньше">−</button>
+            <span class="trim-inline-val">${formatClock(c.vodStartS)}</span>
+            <button type="button" class="btn btn-nudge" data-action="trim" data-clip-id="${escapeHtml(c.id)}" data-field="start" data-delta="1" title="Начать на 1 сек позже">+</button>
           </div>
-
-          <div class="trim-box">
-            <span class="trim-box-label">Конец</span>
-            <div class="trim-box-controls">
-              <button type="button" class="btn btn-nudge" data-action="trim" data-clip-id="${escapeHtml(c.id)}" data-field="end" data-delta="-1" title="Закончить на 1 сек раньше">−1с</button>
-              <span class="trim-box-val">${formatClock(c.vodEndS)}</span>
-              <button type="button" class="btn btn-nudge" data-action="trim" data-clip-id="${escapeHtml(c.id)}" data-field="end" data-delta="1" title="Закончить на 1 сек позже">+1с</button>
-            </div>
+          <span class="trim-inline-sep" aria-hidden="true"></span>
+          <div class="trim-inline">
+            <span class="trim-inline-label">Конец</span>
+            <button type="button" class="btn btn-nudge" data-action="trim" data-clip-id="${escapeHtml(c.id)}" data-field="end" data-delta="-1" title="Закончить на 1 сек раньше">−</button>
+            <span class="trim-inline-val">${formatClock(c.vodEndS)}</span>
+            <button type="button" class="btn btn-nudge" data-action="trim" data-clip-id="${escapeHtml(c.id)}" data-field="end" data-delta="1" title="Закончить на 1 сек позже">+</button>
           </div>
         </div>
 
@@ -2030,7 +2311,7 @@ function buildClipCardHtml(c, showMatchInfo, index = 99) {
             data-clip-id="${escapeHtml(c.id)}"
             title="${isPreviewReady(c) ? 'Превью готово' : 'Открыть предпросмотр'}"
           >
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true">
               <path d="M8 5v14l11-7z" />
             </svg>
             <span>Предпросмотр</span>
@@ -2039,12 +2320,6 @@ function buildClipCardHtml(c, showMatchInfo, index = 99) {
           ${
             isExported
               ? `
-                <button type="button" class="btn btn-play-done" data-action="preview-exported" data-clip-id="${escapeHtml(c.id)}" title="Воспроизвести готовый клип">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M20 6L9 17l-5-5" />
-                  </svg>
-                  <span>Готово</span>
-                </button>
                 <a class="btn btn-secondary btn-download-clip" href="${escapeHtml((c.exported.url || `/api/output?path=${encodeURIComponent(c.exported.outputPath)}`) + (String(c.exported.url || '').includes('download=') ? '' : '&download=1'))}" download title="Скачать готовый MP4">
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -2063,22 +2338,23 @@ function buildClipCardHtml(c, showMatchInfo, index = 99) {
 }
 
 // Single card DOM update (fast, avoids re-rendering entire grid on trim/export events)
-function refreshClipCard(clipId) {
-  const clip = state.clips.find((c) => c.id === clipId);
+function refreshClipCard(clipId, card = null) {
+  const clip = getClipById(clipId);
   if (!clip) return;
-  const existing = els.clipsGrid.querySelector(`[data-clip-id="${CSS.escape(clipId)}"].clip-card`);
+  const existing = card || els.clipsGrid.querySelector(`[data-clip-id="${CSS.escape(clipId)}"].clip-card`);
   if (!existing) return;
   const temp = document.createElement('div');
-  const visibleIdx = getVisibleClips().findIndex((c) => c.id === clipId);
-  temp.innerHTML = buildClipCardHtml(clip, state.activeMatchId === 'all', visibleIdx >= 0 ? visibleIdx : 99).trim();
+  temp.innerHTML = buildClipCardHtml(clip, state.activeMatchId === 'all', Number(existing.dataset.index ?? 99)).trim();
   existing.replaceWith(temp.firstElementChild);
 }
 
 // Timings & Trim
 function trimClip(clipId, field, delta) {
-  const clip = state.clips.find((c) => c.id === clipId);
+  const clip = getClipById(clipId);
   if (!clip) return;
 
+  const oldKey = getPreviewKey(clip);
+  state.preview.snappedMarkersCache.delete(getClipMarkersKey(clip));
   if (field === 'start') {
     const next = Math.max(0, Math.min(clip.vodEndS - 1, clip.vodStartS + delta));
     clip.vodStartS = round1(next);
@@ -2087,12 +2363,22 @@ function trimClip(clipId, field, delta) {
     const next = Math.max(clip.vodStartS + 1, Math.min(maxEnd, clip.vodEndS + delta));
     clip.vodEndS = round1(next);
   }
+  if (oldKey !== getPreviewKey(clip)) clip.exported = null;
+  state.preview.activePrefetch.get(oldKey)?.abort();
+  state.preview.readyKeys.delete(oldKey);
 
   refreshClipCard(clipId);
   updateExportBar();
   saveSessionState();
 
   if (state.preview.clipId === clipId && !els.previewModal.hidden) {
+    els.previewModeTabs.hidden = !hasCurrentRender(clip);
+    if (!hasCurrentRender(clip) && state.preview.mode === 'exported') {
+      state.preview.mode = 'source';
+      applyPreviewMode(clip);
+      return;
+    }
+    cancelMarkerRefinement();
     updatePreviewTrimReadout(clip);
     if (state.preview.mode === 'source') {
       clearTimeout(state.preview.reloadTimer);
@@ -2127,7 +2413,8 @@ function recalcAllTimings({ silent = false } = {}) {
   if (state.clips.length === 0) return;
 
   for (const c of state.clips) {
-    if (c.multiLabel === 'CLIP' || state.analyzeResult?.sourceType === 'twitch_clip') continue;
+    if (isImportedClip(c)) continue;
+    const previousKey = getPreviewKey(c);
     const anchor = typeof c.vodEventS === 'number' ? c.vodEventS : c.vodStartS;
     const span = typeof c.spanS === 'number' ? c.spanS : 0;
     const nextStart = Math.max(0, anchor - state.prePadS);
@@ -2135,7 +2422,10 @@ function recalcAllTimings({ silent = false } = {}) {
     const nextEnd = state.videoDurationS > 0 ? Math.min(state.videoDurationS, rawEnd) : rawEnd;
     c.vodStartS = round1(nextStart);
     c.vodEndS = round1(Math.max(nextStart + 1, nextEnd));
+    if (previousKey !== getPreviewKey(c)) c.exported = null;
   }
+
+  resetPreviewSession();
 
   renderClipsGrid();
   updateExportBar();
@@ -2155,19 +2445,71 @@ function recalcAllTimings({ silent = false } = {}) {
 }
 
 // Export flow
-async function startExport() {
+function renderKey(clip) {
+  return JSON.stringify([state.videoPath, clip.vodStartS, clip.vodEndS, state.preset,
+    state.encoder, state.quality, state.fps, state.volume]);
+}
+
+function hasCurrentRender(clip) {
+  return Boolean(clip?.exported?.outputPath && clip.exported.renderKey === renderKey(clip));
+}
+
+async function launchExportJob({ endpoint, buildPayload, startMessage, errorToastPrefix, emptyToast, targetClips }) {
   if (state.isExporting || state.isAnalyzing) return;
 
-  const selected = getVisibleClips().filter((c) => c.selected);
+  const selected = Array.isArray(targetClips)
+    ? targetClips
+    : getVisibleClips().filter((c) => c.selected);
   if (selected.length === 0) {
-    showToast('Выберите хотя бы один клип для экспорта', 'warn');
+    showToast(emptyToast || 'Выберите хотя бы один клип для экспорта', 'warn');
     return;
   }
 
   state.outputDir = els.outputDirInput.value.trim();
   saveLocalPrefs();
 
-  const payload = {
+  const renderKeys = new Map(selected.map((c) => [c.id, renderKey(c)]));
+  const payload = buildPayload(selected);
+  if (state.outputDir) payload.outputDir = state.outputDir;
+
+  closeEventSource();
+  state.isExporting = true;
+  state.activeRenderClipIds.clear();
+  // Keep failed clips retryable until a successful result arrives, even if the request fails.
+  renderFilterBar();
+  updateButtonsState();
+
+  showProgress({
+    stage: 'export',
+    percent: 1,
+    current: 0,
+    total: selected.length,
+    message: startMessage(selected.length),
+  });
+
+  try {
+    const { jobId } = await apiFetch(endpoint, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    attachExportJob(jobId, selected.length, renderKeys);
+  } catch (err) {
+    state.activeRenderClipIds.clear();
+    state.isExporting = false;
+    showProgress({
+      stage: 'error',
+      percent: 100,
+      message: err.message,
+      status: 'error',
+    });
+    showToast(`${errorToastPrefix}: ${err.message}`, 'err', 6000);
+    renderFilterBar();
+    updateButtonsState();
+  }
+}
+
+function buildBaseExportPayload(selected) {
+  return {
     videoPath: state.videoPath,
     preset: state.preset,
     encoder: state.encoder,
@@ -2183,44 +2525,28 @@ async function startExport() {
       multiLabel: getMultiBadgeText(c),
     })),
   };
-  if (state.outputDir) payload.outputDir = state.outputDir;
+}
 
-  closeEventSource();
-  state.isExporting = true;
-  state.activeRenderClipIds.clear();
-  for (const c of selected) {
-    c.exportError = null;
-  }
-  renderClipsGrid();
-  updateButtonsState();
-
-  showProgress({
-    stage: 'export',
-    percent: 1,
-    current: 0,
-    total: selected.length,
-    message: `Запуск экспорта (${selected.length} клип.)…`,
+function startExport() {
+  return launchExportJob({
+    endpoint: '/api/export',
+    buildPayload: buildBaseExportPayload,
+    startMessage: (n) => `Запуск экспорта (${n} клип.)…`,
+    errorToastPrefix: 'Ошибка запуска экспорта',
+    emptyToast: 'Выберите хотя бы один клип для экспорта',
   });
+}
 
-  try {
-    const { jobId } = await apiFetch('/api/export', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    attachExportJob(jobId, selected.length);
-  } catch (err) {
-    state.activeRenderClipIds.clear();
-    state.isExporting = false;
-    renderClipsGrid();
-    showProgress({
-      stage: 'error',
-      percent: 100,
-      message: err.message,
-      status: 'error',
-    });
-    showToast(`Ошибка запуска экспорта: ${err.message}`, 'err', 6000);
-    updateButtonsState();
-  }
+function retryFailedExports() {
+  const failed = state.clips.filter((c) => Boolean(c.exportError));
+  return launchExportJob({
+    endpoint: '/api/export',
+    targetClips: failed,
+    buildPayload: buildBaseExportPayload,
+    startMessage: (n) => `Повтор экспорта (${n} клип.)…`,
+    errorToastPrefix: 'Ошибка повторного экспорта',
+    emptyToast: 'Нет клипов с ошибками экспорта',
+  });
 }
 
 async function loadCapCutStatus() {
@@ -2231,84 +2557,46 @@ async function loadCapCutStatus() {
     } else {
       els.exportCapCutBtn.title = 'CapCut не найден — создаст папку с медиа и .edl';
     }
-  } catch {
+  } catch (err) {
+    console.debug('[loadCapCutStatus]', err.name);
     // Keep default tooltip quietly
   }
 }
 
-async function startCapCutExport() {
-  if (state.isExporting || state.isAnalyzing) return;
-
-  const selected = getVisibleClips().filter((c) => c.selected);
-  if (selected.length === 0) {
-    showToast('Выберите хотя бы один клип для проекта CapCut', 'warn');
-    return;
-  }
-
-  state.outputDir = els.outputDirInput.value.trim();
-  saveLocalPrefs();
-
-  const payload = {
-    videoPath: state.videoPath,
-    preset: state.preset,
-    encoder: state.encoder,
-    quality: state.quality,
-    fps: state.fps,
-    volume: state.volume,
-    includeMarkers: true,
-    clips: selected.map((c) => ({
-      id: c.id,
-      matchId: c.matchId,
-      vodStartS: c.vodStartS,
-      vodEndS: c.vodEndS,
-      vodEventS: c.vodEventS,
-      gameTimeS: c.gameTimeS,
-      gameClock: c.gameClock,
-      multiLabel: getMultiBadgeText(c),
-      score: c.score,
-      tags: Array.isArray(c.tags) ? c.tags : undefined,
-      victims: Array.isArray(c.victims) ? c.victims : undefined,
-      exportedPath: c.exported?.outputPath || c.exportedPath || null,
-    })),
-  };
-  if (state.outputDir) payload.outputDir = state.outputDir;
-
-  closeEventSource();
-  state.isExporting = true;
-  state.activeRenderClipIds.clear();
-  for (const c of selected) {
-    c.exportError = null;
-  }
-  renderClipsGrid();
-  updateButtonsState();
-
-  showProgress({
-    stage: 'export',
-    percent: 1,
-    current: 0,
-    total: selected.length,
-    message: `Сборка проекта CapCut (${selected.length} клип.)…`,
+function startCapCutExport() {
+  return launchExportJob({
+    endpoint: '/api/export/capcut',
+    buildPayload: (selected) => ({
+      videoPath: state.videoPath,
+      sourceWidth: state.analyzeResult?.width,
+      sourceHeight: state.analyzeResult?.height,
+      preset: state.preset,
+      encoder: state.encoder,
+      quality: state.quality,
+      fps: state.fps,
+      volume: state.volume,
+      includeMarkers: true,
+      clips: selected.map((c) => ({
+        id: c.id,
+        matchId: c.matchId,
+        vodStartS: c.vodStartS,
+        vodEndS: c.vodEndS,
+        vodEventS: c.vodEventS,
+        gameTimeS: c.gameTimeS,
+        gameClock: c.gameClock,
+        multiLabel: getMultiBadgeText(c),
+        score: c.score,
+        tags: Array.isArray(c.tags) ? c.tags : undefined,
+        victims: Array.isArray(c.victims) ? c.victims : undefined,
+        vodLastEventS: c.vodLastEventS,
+        onsetCalibrated: hasCalibration(c),
+        exportedPath: hasCurrentRender(c) ? c.exported.outputPath : null,
+      })),
+    }),
+    startMessage: (n) => `Сборка проекта CapCut (${n} клип.)…`,
+    errorToastPrefix: 'Ошибка экспорта в CapCut',
+    emptyToast: 'Выберите хотя бы один клип для проекта CapCut',
   });
-
-  try {
-    const { jobId } = await apiFetch('/api/export/capcut', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    attachExportJob(jobId, selected.length);
-  } catch (err) {
-    state.activeRenderClipIds.clear();
-    state.isExporting = false;
-    renderClipsGrid();
-    showProgress({
-      stage: 'error',
-      percent: 100,
-      message: err.message,
-      status: 'error',
-    });
-    showToast(`Ошибка экспорта в CapCut: ${err.message}`, 'err', 6000);
-    updateButtonsState();
-  }
 }
 
 async function openOutputFolder(targetPath) {
@@ -2324,10 +2612,9 @@ async function openOutputFolder(targetPath) {
 }
 
 // Summary & Button States
-function updateButtonsState() {
+function updateButtonsState(selectedCount = getVisibleClips({ sorted: false }).filter((c) => c.selected).length) {
   const busy = state.isAnalyzing || state.isExporting;
   const hasClips = state.clips.length > 0;
-  const selectedCount = getVisibleClips().filter((c) => c.selected).length;
 
   els.analyzeBtn.disabled = busy;
   const isClipInput = isTwitchClipUrl(els.videoPathInput.value.trim());
@@ -2344,8 +2631,8 @@ function updateButtonsState() {
   els.selectTop5Btn.disabled = !hasClips || busy;
   els.selectAllBtn.disabled = !hasClips || busy;
   els.deselectAllBtn.disabled = !hasClips || busy;
-  els.selectMultiBtn.disabled = !hasClips || busy;
   els.recalcTimingsBtn.disabled = !hasClips || busy;
+  els.retryErrorsBtn.disabled = busy;
   els.resetSessionBtn.hidden = !hasClips;
   els.resetSessionBtn.disabled = busy;
 
@@ -2361,8 +2648,19 @@ function updateButtonsState() {
   els.openFolderBtn.disabled = !hasFolder;
 }
 
-function updateExportBar() {
-  const selected = getVisibleClips().filter((c) => c.selected);
+let lastRenderSettings;
+function updateExportBar(visible = getVisibleClips({ sorted: false })) {
+  const settings = JSON.stringify([state.preset, state.encoder, state.quality, state.fps, state.volume]);
+  if (lastRenderSettings !== settings) {
+    lastRenderSettings = settings;
+    els.clipsGrid.querySelectorAll('.clip-card').forEach((card) => {
+      const clip = getClipById(card.dataset.clipId);
+      if (clip?.exported && card.classList.contains('is-exported') !== hasCurrentRender(clip)) {
+        refreshClipCard(clip.id, card);
+      }
+    });
+  }
+  const selected = visible.filter((c) => c.selected);
   const totalDur = selected.reduce((sum, c) => sum + Math.max(0, c.vodEndS - c.vodStartS), 0);
 
   els.selectedCountLabel.textContent = String(selected.length);
@@ -2395,7 +2693,8 @@ function updateExportBar() {
         : '';
   els.summaryQualityChip.textContent = `${QUALITY_LABELS[state.quality] || state.quality} ${state.fps} FPS${volSuffix}`;
 
-  updateButtonsState();
+  renderFilterBar();
+  updateButtonsState(selected.length);
 }
 
 // File Browser Modal (supports 'file' and 'dir' modes)
@@ -2404,7 +2703,7 @@ async function openBrowseModal(mode = 'file') {
   const isDir = state.browse.mode === 'dir';
   els.browseModalTitle.textContent = isDir ? 'Выбор папки вывода' : 'Выбор видеофайла';
   els.browseConfirmBtn.textContent = isDir ? 'Выбрать эту папку' : 'Выбрать';
-  els.browseModal.hidden = false;
+  openModal('browseModal');
   els.browseFilterInput.value = '';
   state.browse.selectedPath = '';
   els.browseConfirmBtn.disabled = !isDir;
@@ -2519,7 +2818,6 @@ function confirmBrowseSelection(chosenPath) {
   const chosen = chosenPath || state.browse.selectedPath;
   if (!chosen) return;
   els.videoPathInput.value = chosen;
-  state.videoPath = chosen;
   addRecentSource(chosen);
   updateTwitchBadge();
   saveLocalPrefs();
@@ -2540,7 +2838,7 @@ function openRosterModal() {
   els.rosterLinkTwitchToggle.checked = true;
 
   renderRosterModal();
-  els.rosterModal.hidden = false;
+  openModal('rosterModal');
 }
 
 function renderRosterModal() {
@@ -2607,6 +2905,7 @@ async function handleSwitchPlayer(accountId) {
     matchId: match.matchId,
     steamId3: String(accountId),
     offsetS: match.offsetS,
+    offsetTable: match.offsetTable,
     prePadS: state.prePadS,
     postPadS: state.postPadS,
     mergeGapS: state.mergeGapS,
@@ -2620,46 +2919,18 @@ async function handleSwitchPlayer(accountId) {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+    if (!state.matches.includes(match) || state.videoPath !== payload.videoPath) return;
     const updatedMatch = data?.match || data;
     if (!updatedMatch) throw new Error('Пустой ответ сервера');
 
     const idx = state.matches.findIndex((m) => String(m.matchId) === String(match.matchId));
-    if (idx >= 0) state.matches[idx] = updatedMatch;
+    if (idx >= 0) state.matches[idx] = { ...updatedMatch, clips: [] };
 
     // Rebuild clips for that match only
     const otherClips = state.clips.filter((c) => String(c.matchId) !== String(match.matchId));
-    const newMatchClips = (Array.isArray(updatedMatch.clips) ? updatedMatch.clips : []).map((c) => {
-      const vodEventS =
-        typeof c.vodEventS === 'number'
-          ? c.vodEventS
-          : typeof c.vodStartS === 'number'
-            ? c.vodStartS + state.prePadS
-            : 0;
-      const spanS =
-        typeof c.endGameTimeS === 'number' && typeof c.gameTimeS === 'number'
-          ? Math.max(0, c.endGameTimeS - c.gameTimeS)
-          : 0;
-      const vodStartS = Math.max(0, vodEventS - state.prePadS);
-      const rawEnd = vodEventS + spanS + state.postPadS;
-      const vodEndS = state.videoDurationS > 0 ? Math.min(state.videoDurationS, rawEnd) : rawEnd;
-      return {
-        ...c,
-        matchId: c.matchId ?? updatedMatch.matchId,
-        heroName: updatedMatch.heroName || `Hero #${updatedMatch.heroId ?? '?'}`,
-        vodEventS,
-        spanS,
-        vodStartS: round1(vodStartS),
-        vodEndS: round1(Math.max(vodStartS + 1, vodEndS)),
-        selected: c.selected !== false,
-        thumbUrl:
-          c.thumbUrl ||
-          `/api/thumb?videoPath=${encodeURIComponent(state.videoPath)}&t=${encodeURIComponent(
-            vodEventS.toFixed(1),
-          )}&w=480`,
-        exported: null,
-        exportError: null,
-      };
-    });
+    const newMatchClips = (Array.isArray(updatedMatch.clips) ? updatedMatch.clips : []).map((c) =>
+      normalizeClip(c, updatedMatch, false),
+    );
 
     // Preserve match order
     const byMatch = new Map();
@@ -2669,9 +2940,10 @@ async function handleSwitchPlayer(accountId) {
       byMatch.get(key).push(c);
     }
     state.clips = state.matches.flatMap((m) => byMatch.get(String(m.matchId)) || []);
-    state.preview.prefetched.clear();
-  state.preview.readyKeys.clear();
-  state.preview.warmupToken++;
+    rebuildClipIndex();
+    state.lastSelectedAnchorId = null;
+    state.lastSelectionSnapshot = null;
+    resetPreviewSession();
 
     if (state.analyzeResult) {
       state.analyzeResult.detectedSteamId3 = String(accountId);
@@ -2686,7 +2958,6 @@ async function handleSwitchPlayer(accountId) {
     renderVodMeta(state.analyzeResult);
     renderMatchTabs();
     renderClipsGrid();
-    updateButtonsState();
     updateExportBar();
     saveSessionState();
     if (payload.linkTwitchLogin) loadAccounts();
@@ -2723,16 +2994,47 @@ function markPreviewReady(clip, readyKey) {
   }
 }
 
+function cancelMarkerRefinement() {
+  state.preview.markerRequest?.abort();
+  state.preview.markerRequest = null;
+}
+
+function resetPreviewSession() {
+  if (!els.previewModal.hidden) closeModal('previewModal');
+  cancelMarkerRefinement();
+  cancelPreviewWarmup();
+  clearTimeout(state.preview.hoverTimer);
+  clearTimeout(state.preview.focusTimer);
+  clearTimeout(state.preview.reloadTimer);
+  state.preview.lastHoverCardId = null;
+  state.preview.readyKeys.clear();
+  state.preview.snappedMarkersCache.clear();
+}
+
 function cancelPreviewWarmup() {
   state.preview.warmupToken++;
+  state.preview.prefetchQueue.length = 0;
+  for (const request of state.preview.activePrefetch.values()) request.abort();
+  state.preview.activePrefetch.clear();
+}
+
+function drainPreviewQueue() {
+  const { prefetchQueue, activePrefetch, maxPrefetchConcurrency } = state.preview;
+  while (prefetchQueue.length && activePrefetch.size < maxPrefetchConcurrency) {
+    prefetchPreviewClip(prefetchQueue.shift());
+  }
 }
 
 async function prefetchPreviewClip(clip) {
   if (!clip || !state.videoPath) return false;
   const key = getPreviewKey(clip);
   if (state.preview.readyKeys.has(key)) return true;
-  if (state.preview.prefetched.has(key)) return false;
-  state.preview.prefetched.add(key);
+  const { activePrefetch, maxPrefetchConcurrency } = state.preview;
+  if (activePrefetch.has(key) || activePrefetch.size >= maxPrefetchConcurrency) return false;
+  const request = new AbortController();
+  const { signal } = request;
+  activePrefetch.set(key, request);
+  const timeout = setTimeout(() => request.abort(), 60000);
 
   const payload = {
     videoPath: state.videoPath,
@@ -2744,24 +3046,30 @@ async function prefetchPreviewClip(clip) {
   }
   try {
     const res = await fetch('/api/preview/prefetch', {
+      signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      if (data && data.cached === true) {
+    if (res.status === 200) {
+      const data = await res.json();
+      if (signal.aborted || key !== getPreviewKey(clip)) return false;
+      if (data?.ok === true && data.cached === true) {
         markPreviewReady(clip, key);
         return true;
       }
-      // Backend kicked off async warm-up; poll once lightly or wait on next open
-      return true;
     }
-    state.preview.prefetched.delete(key);
     return false;
-  } catch {
-    state.preview.prefetched.delete(key);
+  } catch (err) {
+    if (signal.aborted) return false;
+    console.debug('[prefetchPreviewClip]', err.name);
     return false;
+  } finally {
+    clearTimeout(timeout);
+    if (activePrefetch.get(key) === request) {
+      activePrefetch.delete(key);
+      drainPreviewQueue();
+    }
   }
 }
 
@@ -2779,8 +3087,9 @@ function prefetchAdjacentClips(clipId) {
   const visible = getVisibleClips();
   const idx = visible.findIndex((c) => c.id === clipId);
   if (idx < 0) return;
-  if (idx + 1 < visible.length) prefetchPreviewClip(visible[idx + 1]);
-  if (idx - 1 >= 0) prefetchPreviewClip(visible[idx - 1]);
+  // Keep only the latest neighbours when the user holds an arrow key.
+  state.preview.prefetchQueue = [visible[idx + 1], visible[idx - 1]].filter(Boolean);
+  drainPreviewQueue();
 }
 
 function syncPreviewHeaderState(clip) {
@@ -2788,9 +3097,11 @@ function syncPreviewHeaderState(clip) {
   const idx = visible.findIndex((c) => c.id === clip.id);
   if (idx >= 0 && visible.length > 0) {
     els.previewCounter.textContent = `${idx + 1} / ${visible.length}`;
-    els.previewCounter.hidden = false;
+    if (els.previewNavPill) els.previewNavPill.hidden = false;
+    if (els.previewPrevBtn) els.previewPrevBtn.disabled = visible.length <= 1;
+    if (els.previewNextBtn) els.previewNextBtn.disabled = visible.length <= 1;
   } else {
-    els.previewCounter.hidden = true;
+    if (els.previewNavPill) els.previewNavPill.hidden = true;
   }
 
   els.previewSelectToggleBtn.classList.toggle('is-selected', Boolean(clip.selected));
@@ -2803,6 +3114,146 @@ function syncPreviewHeaderState(clip) {
   els.previewGuideOverlay.hidden = !showGuideBtn || !state.preview.guide916;
 }
 
+function buildClipMarkerPoints(clip) {
+  if (!clip || isImportedClip(clip)) return [];
+  const dur = Math.max(0.1, Number(clip.vodEndS) - Number(clip.vodStartS));
+  const baseStart = Number(clip.vodStartS) || 0;
+  const anchorVod = typeof clip.vodEventS === 'number' ? clip.vodEventS : baseStart + dur * 0.5;
+  const baseGameT = typeof clip.gameTimeS === 'number' ? clip.gameTimeS : null;
+  const victims = Array.isArray(clip.victims) ? clip.victims : [];
+  const isMulti = (Number(clip.killCount) || 1) >= 2;
+  const points = [];
+
+  if (victims.length > 0) {
+    victims.forEach((v, idx) => {
+      const vg = typeof v?.gameTimeS === 'number' ? v.gameTimeS : null;
+      if (Number.isFinite(v?.vodEventS) || (vg !== null && baseGameT !== null)) {
+        const rel = (Number.isFinite(v.vodEventS) ? v.vodEventS : anchorVod + vg - baseGameT) - baseStart;
+        const label = `${isMulti ? `${idx + 1}/${victims.length} ` : ''}${v.heroName || formatClock(vg ?? 0)}`;
+        points.push({ relS: rel, label, multi: isMulti });
+      }
+    });
+  }
+  if (points.length === 0) {
+    points.push({
+      relS: anchorVod - baseStart,
+      label: `${getMultiBadgeText(clip)} · ${clip.gameClock || formatClock(clip.gameTimeS || 0)}`,
+      multi: isMulti,
+    });
+  }
+
+  return points.filter((p) => Number.isFinite(p.relS) && p.relS >= 0 && p.relS <= dur + 0.5);
+}
+
+function getClipMarkersKey(clip) {
+  return `${clip.id}|${getPreviewKey(clip)}`;
+}
+
+function clipNeedsMarkerRefine(clip) {
+  return clip && !isImportedClip(clip) && state.preview.mode === 'source' && state.videoPath
+    && !hasCalibration(clip) && !state.preview.snappedMarkersCache.has(getClipMarkersKey(clip));
+}
+
+function renderScrubberMarkers(clip, overridePoints = null) {
+  if (!els.previewScrubberMarkers) return;
+  if (!clip || isImportedClip(clip)) {
+    els.previewScrubberMarkers.classList.remove('is-refining');
+    els.previewScrubberMarkers.innerHTML = '';
+    return;
+  }
+  const dur = Math.max(0.1, Number(clip.vodEndS) - Number(clip.vodStartS));
+  const cacheKey = getClipMarkersKey(clip);
+  const hasCached = state.preview.snappedMarkersCache.has(cacheKey);
+  const points =
+    Array.isArray(overridePoints)
+      ? overridePoints
+      : hasCached
+        ? state.preview.snappedMarkersCache.get(cacheKey)
+        : buildClipMarkerPoints(clip);
+
+  // Hide uncalibrated markers until visual snapping completes so they never visibly jump
+  const waitRefine = !Array.isArray(overridePoints) && !hasCached && clipNeedsMarkerRefine(clip);
+  els.previewScrubberMarkers.classList.toggle('is-refining', waitRefine);
+
+  els.previewScrubberMarkers.innerHTML = points
+    .filter((p) => Number.isFinite(p.relS) && p.relS >= 0 && p.relS <= dur + 0.5)
+    .map((p) => {
+      const pct = Math.max(1, Math.min(99, (p.relS / dur) * 100));
+      const seekT = Math.max(0, p.relS - 0.5);
+      const deltaTxt = p.snapped && typeof p.deltaS === 'number' && Math.abs(p.deltaS) >= 0.05
+        ? ` (${p.deltaS >= 0 ? '+' : ''}${p.deltaS.toFixed(1)}с)`
+        : '';
+      return `<button type="button" class="scrubber-marker${p.multi ? ' is-multi' : ''}${p.snapped ? ' is-snapped' : ''}" data-seek-s="${seekT.toFixed(2)}" style="left:${pct.toFixed(2)}%" title="${escapeHtml((p.label || '') + deltaTxt)}" aria-label="Перейти к убийству ${escapeHtml(p.label || '')}"></button>`;
+    })
+    .join('');
+}
+
+async function refinePreviewMarkers(clip) {
+  if (!clipNeedsMarkerRefine(clip) || state.preview.markerRequest) return;
+  const cacheKey = getClipMarkersKey(clip);
+  const basePoints = buildClipMarkerPoints(clip);
+  if (basePoints.length === 0) {
+    els.previewScrubberMarkers?.classList.remove('is-refining');
+    return;
+  }
+
+  const request = new AbortController();
+  state.preview.markerRequest = request;
+  const payload = {
+    videoPath: state.videoPath,
+    start: clip.vodStartS,
+    end: clip.vodEndS,
+    pad: 0,
+    markers: basePoints.map((p) => ({ relS: Number(p.relS.toFixed(3)), label: p.label })),
+  };
+  if (state.analyzeResult?.sourceType === 'twitch' && state.analyzeResult?.twitchMeta?.vodId) {
+    payload.vodId = state.analyzeResult.twitchMeta.vodId;
+  }
+
+  try {
+    const res = await fetch('/api/preview/markers', {
+      signal: request.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data || !data.ok || !data.ready || !Array.isArray(data.markers)) return;
+
+    const merged = basePoints.map((bp, idx) => {
+      const m = data.markers[idx];
+      if (!m || !Number.isFinite(Number(m.relS))) return bp;
+      return {
+        ...bp,
+        relS: Number(m.relS),
+        snapped: Boolean(m.snapped),
+        deltaS: typeof m.deltaS === 'number' ? m.deltaS : undefined,
+      };
+    });
+    if (request.signal.aborted || getClipMarkersKey(clip) !== cacheKey || els.previewModal.hidden) return;
+    state.preview.snappedMarkersCache.set(cacheKey, merged);
+    renderScrubberMarkers(clip, merged);
+  } catch (err) {
+    if (!request.signal.aborted) console.debug('[refinePreviewMarkers]', err.message);
+  } finally {
+    if (request === state.preview.markerRequest) {
+      state.preview.markerRequest = null;
+      els.previewScrubberMarkers?.classList.remove('is-refining');
+    }
+  }
+}
+
+function syncPreviewSpeedUI() {
+  if (!els.previewSpeedGroup) return;
+  const cur = Number(state.preview.playbackRate) || 1;
+  els.previewSpeedGroup.querySelectorAll('.preview-speed-btn').forEach((btn) => {
+    const active = Math.abs(Number(btn.dataset.speed) - cur) < 0.01;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-checked', String(active));
+  });
+}
+
 function stepPreviewClip(delta) {
   const visible = getVisibleClips();
   if (visible.length === 0) return;
@@ -2810,33 +3261,35 @@ function stepPreviewClip(delta) {
   if (idx < 0) return;
   const nextIdx = (idx + delta + visible.length) % visible.length;
   const nextClip = visible[nextIdx];
-  const nextMode = state.preview.mode === 'exported' && nextClip.exported ? 'exported' : 'source';
+  const nextMode = state.preview.mode === 'exported' && hasCurrentRender(nextClip) ? 'exported' : 'source';
   openPreviewModal(nextClip.id, nextMode);
 }
 
 // Video Preview Modal
 function openPreviewModal(clipId, mode = 'source') {
-  const clip = state.clips.find((c) => c.id === clipId);
+  const clip = getClipById(clipId);
   if (!clip) return;
 
   state.preview.clipId = clipId;
-  state.preview.mode = mode === 'exported' && clip.exported ? 'exported' : 'source';
+  state.preview.mode = mode === 'exported' && hasCurrentRender(clip) ? 'exported' : 'source';
 
   els.previewModalTitle.textContent = `${getMultiBadgeText(clip)} · ${clip.gameClock || formatClock(clip.gameTimeS)}`;
-  els.previewSubtitle.textContent = `#${clip.matchId} · ${clip.heroName || ''}`;
-  if (clip.multiLabel !== 'CLIP' && Number.isFinite(clip.score)) {
-    els.previewScoreBadge.textContent = String(Math.round(clip.score));
-    els.previewScoreBadge.className = `score-pill ${getScoreTierClass(clip.score)}`;
+  els.previewSubtitle.textContent = `#${clip.matchId} ${clip.heroName || ''}`.trim();
+  const previewScore = getClipScore(clip);
+  if (Number.isFinite(previewScore)) {
+    const hasTradeTag = Array.isArray(clip.tags) && clip.tags.includes('Размен');
+    els.previewScoreBadge.textContent = String(Math.round(previewScore));
+    els.previewScoreBadge.className = `score-num preview-score-num ${getScoreTierClass(previewScore)}${hasTradeTag ? ' is-trade' : ''}`;
     els.previewScoreBadge.title = formatScoreTooltip(clip);
     els.previewScoreBadge.hidden = false;
   } else {
     els.previewScoreBadge.hidden = true;
   }
 
-  els.previewModeTabs.hidden = !clip.exported;
+  els.previewModeTabs.hidden = !hasCurrentRender(clip);
   els.previewEndedOverlay.hidden = true;
   els.previewErrorOverlay.hidden = true;
-  els.previewModal.hidden = false;
+  openModal('previewModal');
 
   // Sync player audio preferences
   els.previewVideo.volume = state.previewVolume;
@@ -2849,8 +3302,18 @@ function openPreviewModal(clipId, mode = 'source') {
   prefetchAdjacentClips(clipId);
 }
 
+function isCurrentPreview() {
+  const video = els.previewVideo;
+  return !els.previewModal.hidden && state.preview.clipId != null
+    && video.hasAttribute('src') && video.currentSrc === video.src;
+}
+
 function applyPreviewMode(clip) {
-  const isExported = state.preview.mode === 'exported' && clip.exported;
+  cancelMarkerRefinement();
+  clearTimeout(state.preview.reloadTimer);
+  state.preview.draggingScrubber = false;
+  const isExported = state.preview.mode === 'exported' && hasCurrentRender(clip);
+  if (!isExported) state.preview.mode = 'source';
   els.previewSourceTab.classList.toggle('is-active', !isExported);
   els.previewExportedTab.classList.toggle('is-active', isExported);
   syncPreviewHeaderState(clip);
@@ -2862,7 +3325,30 @@ function applyPreviewMode(clip) {
 
   const video = els.previewVideo;
   video.pause();
+  video.playbackRate = Number(state.preview.playbackRate) || 1;
+  syncPreviewSpeedUI();
   els.previewScrubber.value = '0';
+
+  const expectedDur = Math.max(
+    0.1,
+    isExported ? clip.exported?.durationS || clip.vodEndS - clip.vodStartS : clip.vodEndS - clip.vodStartS,
+  );
+  els.previewTimeLabel.textContent = `0.0 / ${expectedDur.toFixed(1)}с`;
+
+  if (els.previewPosterBg) {
+    if (clip.thumbUrl) {
+      els.previewPosterBg.src = clip.thumbUrl;
+      els.previewPosterBg.hidden = false;
+    } else {
+      els.previewPosterBg.hidden = true;
+    }
+  }
+  // Reserve the frame before the browser knows the video's intrinsic size.
+  const { width, height } = state.analyzeResult ?? {};
+  const ratio = Number(width) / Number(height);
+  els.previewStage.style.setProperty('--source-ratio', Number.isFinite(ratio) && ratio > 0 ? String(ratio) : '16 / 9');
+  els.previewStage.classList.add('is-loading');
+  renderScrubberMarkers(clip);
 
   const targetUrl = isExported
     ? clip.exported.url || `/api/output?path=${encodeURIComponent(clip.exported.outputPath)}`
@@ -2871,7 +3357,7 @@ function applyPreviewMode(clip) {
       )}&end=${encodeURIComponent(clip.vodEndS)}`;
 
   if (isExported) {
-    const isPortrait = PRESETS[state.preset]?.portrait !== false;
+    const isPortrait = clip.exported.portrait ?? (PRESETS[state.preset]?.portrait !== false);
     els.previewStage.classList.toggle('is-portrait', isPortrait);
     const metaParts = [];
     if (clip.exported.sizeBytes) metaParts.push(formatBytes(clip.exported.sizeBytes));
@@ -2884,7 +3370,7 @@ function applyPreviewMode(clip) {
     els.previewLoadingText.textContent = 'Загрузка клипа…';
   } else {
     els.previewStage.classList.remove('is-portrait');
-    updatePreviewTrimReadout(clip);
+    updatePreviewTrimReadout(clip, 0, expectedDur);
     els.previewLoadingText.textContent = isTwitchUrl(state.videoPath)
       ? 'Подготовка фрагмента с Twitch…'
       : 'Подготовка превью…';
@@ -2893,16 +3379,21 @@ function applyPreviewMode(clip) {
   els.previewLoadingOverlay.hidden = false;
   state.preview.autoplayPending = true;
   video.setAttribute('data-src-url', targetUrl);
+  state.preview.playingKey = isExported ? null : getPreviewKey(clip);
+  // Loading the new resource also aborts the previous media request.
   video.src = targetUrl;
   video.load();
 }
 
-function updatePreviewTrimReadout(clip) {
+function updatePreviewTrimReadout(clip, forceCur = null, forceDur = null) {
   els.previewStartVal.textContent = formatClock(clip.vodStartS);
   els.previewEndVal.textContent = formatClock(clip.vodEndS);
-  const segDur = Math.max(0.1, els.previewVideo.duration || clip.vodEndS - clip.vodStartS);
-  const cur = Math.max(0, Math.min(segDur, els.previewVideo.currentTime || 0));
+  const clipDur = Math.max(0.1, clip.vodEndS - clip.vodStartS);
+  if (els.previewDurPill) els.previewDurPill.textContent = `${clipDur.toFixed(1)}с`;
+  const segDur = forceDur !== null ? Math.max(0.1, forceDur) : Math.max(0.1, els.previewVideo.duration || clipDur);
+  const cur = forceCur !== null ? forceCur : Math.max(0, Math.min(segDur, els.previewVideo.currentTime || 0));
   els.previewTimeLabel.textContent = `${cur.toFixed(1)} / ${segDur.toFixed(1)}с`;
+  renderScrubberMarkers(clip);
 }
 
 function syncPreviewPlayIcon() {
@@ -2930,12 +3421,39 @@ function syncExportVolumeUI() {
       : '<path d="M11 5L6 9H2v6h4l5 4V5z" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" />';
 }
 
+function playPreview() {
+  els.previewVideo.play().catch((err) => {
+    // Switching clips interrupts pending play() promises.
+    if (err.name !== 'AbortError') console.debug('[playPreview]', err.name);
+  });
+}
+
 function replayPreviewSegment() {
-  const clip = state.clips.find((c) => c.id === state.preview.clipId);
+  const clip = getClipById(state.preview.clipId);
   if (!clip) return;
   els.previewEndedOverlay.hidden = true;
   els.previewVideo.currentTime = 0;
-  els.previewVideo.play().catch(() => {});
+  playPreview();
+}
+
+function getTopVisibleModal() {
+  const ids = ['settingsModal', 'rosterModal', 'accountModal', 'previewModal', 'browseModal'];
+  for (const id of ids) {
+    const el = $(id);
+    if (el && !el.hidden) return el;
+  }
+  return null;
+}
+
+function openModal(id) {
+  const modal = $(id);
+  if (!modal) return;
+  const active = document.activeElement;
+  if (active && active instanceof HTMLElement && !modal.contains(active)) {
+    state.modalReturnFocus.set(id, active);
+  }
+  modal.hidden = false;
+  state.activeModalId = id;
 }
 
 function closeModal(id) {
@@ -2944,10 +3462,46 @@ function closeModal(id) {
   modal.hidden = true;
   if (id === 'previewModal') {
     clearTimeout(state.preview.reloadTimer);
+    cancelMarkerRefinement();
+    state.preview.autoplayPending = false;
     els.previewVideo.pause();
+    els.previewVideo.removeAttribute('src');
+    els.previewVideo.load();
+    state.preview.playingKey = null;
+    state.preview.prefetchQueue.length = 0;
     els.previewLoadingOverlay.hidden = true;
     els.previewErrorOverlay.hidden = true;
     state.preview.clipId = null;
+  }
+  if (state.activeModalId === id) {
+    const nextTop = getTopVisibleModal();
+    state.activeModalId = nextTop ? nextTop.id : null;
+  }
+  const returnTarget = state.modalReturnFocus.get(id);
+  state.modalReturnFocus.delete(id);
+  if (returnTarget && returnTarget.isConnected && typeof returnTarget.focus === 'function') {
+    requestAnimationFrame(() => returnTarget.focus());
+  }
+}
+
+function trapModalFocus(e, modal) {
+  const focusable = Array.from(
+    modal.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((el) => !el.hidden && el.offsetParent !== null);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !modal.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !modal.contains(active)) {
+    e.preventDefault();
+    first.focus();
   }
 }
 
@@ -2955,7 +3509,8 @@ function closeModal(id) {
 function safeParseJson(str) {
   try {
     return JSON.parse(str);
-  } catch {
+  } catch (err) {
+    console.debug('[safeParseJson]', err.name);
     return null;
   }
 }
@@ -2988,10 +3543,6 @@ function bindEvents() {
   els.analyzeBtn.addEventListener('click', () => startAnalyze());
   els.videoPathInput.addEventListener('input', updateTwitchBadge);
   els.videoPathInput.addEventListener('change', () => {
-    const val = els.videoPathInput.value.trim();
-    if (!(isClipMode() && state.displaySource && val === state.displaySource)) {
-      state.videoPath = val;
-    }
     updateTwitchBadge();
     saveLocalPrefs();
   });
@@ -3019,7 +3570,6 @@ function bindEvents() {
     const src = state.recentSources[Number(item.dataset.recentIdx)];
     if (src) {
       els.videoPathInput.value = src;
-      state.videoPath = src;
       updateTwitchBadge();
       saveLocalPrefs();
       toggleRecentPopover(false);
@@ -3052,12 +3602,12 @@ function bindEvents() {
         ? String(state.analyzeResult.detectedSteamId3)
         : '';
       els.accountModalError.hidden = true;
-      els.accountModal.hidden = false;
+      openModal('accountModal');
       if (!els.modalAccountNameInput.value) els.modalAccountNameInput.focus();
       else els.modalSteamIdInput.focus();
       return;
     }
-    const chip = e.target.closest('.streamer-chip[data-account-id]');
+    const chip = e.target.closest('[data-account-id]');
     if (!chip) return;
     renderStreamerChips(chip.dataset.accountId || '');
   });
@@ -3258,8 +3808,22 @@ function bindEvents() {
 
   // Preview header actions (select toggle & 9:16 guide)
   els.previewSelectToggleBtn.addEventListener('click', () => {
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
+    const clip = getClipById(state.preview.clipId);
     if (!clip) return;
+    if (state.onlySelected && clip.selected && !isClipMode()) {
+      const visible = getVisibleClips();
+      const index = visible.indexOf(clip);
+      if (index >= 0) visible.splice(index, 1);
+      clip.selected = false;
+      state.lastSelectedAnchorId = null;
+      renderClipsGrid(visible);
+      updateExportBar(visible);
+      saveSessionState();
+      const next = visible[index] || visible.at(-1);
+      if (next) openPreviewModal(next.id, state.preview.mode);
+      else closeModal('previewModal');
+      return;
+    }
     clip.selected = !clip.selected;
     const card = els.clipsGrid.querySelector(`.clip-card[data-clip-id="${CSS.escape(clip.id)}"]`);
     if (card) {
@@ -3275,7 +3839,7 @@ function bindEvents() {
 
   els.previewGuideToggleBtn.addEventListener('click', () => {
     state.preview.guide916 = !state.preview.guide916;
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
+    const clip = getClipById(state.preview.clipId);
     if (clip) syncPreviewHeaderState(clip);
     saveLocalPrefs();
   });
@@ -3285,9 +3849,9 @@ function bindEvents() {
     const tab = e.target.closest('.match-tab');
     if (!tab) return;
     state.activeMatchId = tab.dataset.match || 'all';
+    state.lastSelectedAnchorId = null;
     renderMatchTabs();
-    renderClipsGrid();
-    updateExportBar();
+    renderFilteredClips();
     saveSessionState();
     schedulePreviewWarmup(2);
   });
@@ -3301,94 +3865,179 @@ function bindEvents() {
     state.sortMode = nextSort;
     syncSegmentedUI(els.sortGroup, state.sortMode);
     saveLocalPrefs({ debounced: true });
-    renderClipsGrid();
+    const visible = getVisibleClips();
+    renderClipsGrid(visible);
+    if (nextSort === 'score' && hasAnyMissingScores(visible)) {
+      showToast('У части клипов нет баллов (старая сессия) — нажмите «Найти киллы»', 'warn', 5000);
+    }
   });
+
+  // Score segmented filter (Все / 36+ / 50+)
+  els.filterChips.addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-btn');
+    if (!btn) return;
+    const nextFilter = btn.dataset.filter || 'all';
+    if (state.scoreFilter === nextFilter) return;
+    state.scoreFilter = nextFilter;
+    state.lastSelectedAnchorId = null;
+    renderFilteredClips();
+  });
+
+  // Independent toggles: Серии 2K+, Без разменов, Выбранные
+  els.onlyMultiToggle.addEventListener('click', () => {
+    state.onlyMulti = !state.onlyMulti;
+    state.lastSelectedAnchorId = null;
+    renderFilteredClips();
+  });
+
+  els.hideTradesToggle.addEventListener('click', () => {
+    state.hideTrades = !state.hideTrades;
+    state.lastSelectedAnchorId = null;
+    renderFilteredClips();
+  });
+
+  els.onlySelectedToggle.addEventListener('click', () => {
+    state.onlySelected = !state.onlySelected;
+    state.lastSelectedAnchorId = null;
+    renderFilteredClips();
+  });
+
+  // Empty-state reset filters button
+  els.emptyResetFilterBtn.addEventListener('click', () => {
+    resetFiltersState();
+    state.lastSelectedAnchorId = null;
+    renderFilteredClips();
+  });
+
+  // Retry failed exports only
+  els.retryErrorsBtn.addEventListener('click', () => retryFailedExports());
+
+  // Bulk selection helpers (in-place update + Undo snapshot)
+  function syncCardSelectionInPlace(isSelectedFn) {
+    if (state.onlySelected) {
+      renderClipsGrid();
+      return;
+    }
+    els.clipsGrid.querySelectorAll('.clip-card').forEach((card) => {
+      const checked = Boolean(isSelectedFn(card.dataset.clipId));
+      card.classList.toggle('is-selected', checked);
+      card.classList.toggle('is-unselected', !checked);
+      const cb = card.querySelector('.clip-checkbox');
+      if (cb) cb.checked = checked;
+    });
+  }
+
+  function restoreSelectionSnapshot() {
+    const snap = state.lastSelectionSnapshot;
+    if (!snap) return;
+    state.lastSelectionSnapshot = null;
+    for (const c of state.clips) {
+      if (snap.has(c.id)) c.selected = snap.get(c.id);
+    }
+    syncCardSelectionInPlace((id) => Boolean(getClipById(id)?.selected));
+    updateExportBar();
+    saveSessionState();
+  }
+
+  function applyBulkSelection(applyFn, toastMsg) {
+    state.lastSelectionSnapshot = new Map(state.clips.map((c) => [c.id, Boolean(c.selected)]));
+    const result = applyFn();
+    syncCardSelectionInPlace((id) => Boolean(getClipById(id)?.selected));
+    updateExportBar();
+    saveSessionState();
+    if (toastMsg) {
+      showToast(
+        typeof toastMsg === 'function' ? toastMsg(result) : toastMsg,
+        'info',
+        5500,
+        {
+          label: 'Отменить',
+          onClick: restoreSelectionSnapshot,
+        },
+        'bulk-undo',
+      );
+    }
+  }
 
   // Toolbar
   els.selectTop5Btn.addEventListener('click', () => {
     const visible = getVisibleClips();
-    const ranked = visible.slice().sort((a, b) => {
-      const sa = Number.isFinite(a.score) ? a.score : -1;
-      const sb = Number.isFinite(b.score) ? b.score : -1;
-      if (sb !== sa) return sb - sa;
-      return (Number(a.vodStartS) || 0) - (Number(b.vodStartS) || 0);
-    });
-    const topIds = new Set(ranked.slice(0, 5).map((c) => c.id));
-    for (const c of visible) c.selected = topIds.has(c.id);
-    els.clipsGrid.querySelectorAll('.clip-card').forEach((card) => {
-      const isTop = topIds.has(card.dataset.clipId);
-      card.classList.toggle('is-selected', isTop);
-      card.classList.toggle('is-unselected', !isTop);
-      const cb = card.querySelector('.clip-checkbox');
-      if (cb) cb.checked = isTop;
-    });
-    updateExportBar();
-    saveSessionState();
-    const count = topIds.size;
-    showToast(count >= 5 ? 'Выбраны топ-5 клипов' : `Выбраны топ-${count} клип(ов)`, 'info');
+    if (hasAnyMissingScores(visible)) {
+      showToast('У части клипов нет баллов (старая сессия) — нажмите «Найти киллы»', 'warn', 5000);
+    }
+    applyBulkSelection(
+      () => {
+        const ranked = visible.slice().sort(compareClipsByScore);
+        const topIds = new Set(ranked.slice(0, 5).map((c) => c.id));
+        for (const c of visible) c.selected = topIds.has(c.id);
+        return topIds.size;
+      },
+      (count) => (count >= 5 ? 'Выбраны топ-5 клипов' : `Выбраны топ-${count} клип(ов)`),
+    );
   });
 
   els.selectAllBtn.addEventListener('click', () => {
-    for (const c of getVisibleClips()) c.selected = true;
-    els.clipsGrid.querySelectorAll('.clip-card').forEach((card) => {
-      card.classList.add('is-selected');
-      card.classList.remove('is-unselected');
-      const cb = card.querySelector('.clip-checkbox');
-      if (cb) cb.checked = true;
-    });
-    updateExportBar();
-    saveSessionState();
+    applyBulkSelection(() => {
+      const visible = getVisibleClips();
+      for (const c of visible) c.selected = true;
+      return visible.length;
+    }, (count) => `Выбраны все видимые (${count})`);
   });
 
   els.deselectAllBtn.addEventListener('click', () => {
-    for (const c of getVisibleClips()) c.selected = false;
-    els.clipsGrid.querySelectorAll('.clip-card').forEach((card) => {
-      card.classList.remove('is-selected');
-      card.classList.add('is-unselected');
-      const cb = card.querySelector('.clip-checkbox');
-      if (cb) cb.checked = false;
-    });
-    updateExportBar();
-    saveSessionState();
-  });
-
-  els.selectMultiBtn.addEventListener('click', () => {
-    let count = 0;
-    for (const c of getVisibleClips()) {
-      const isMulti = (Number(c.killCount) || 1) >= 2;
-      c.selected = isMulti;
-      if (isMulti) count++;
-    }
-    renderClipsGrid();
-    updateExportBar();
-    saveSessionState();
-    showToast(`Выбраны только серии 2K+: ${count}`, 'info');
+    applyBulkSelection(() => {
+      const visible = getVisibleClips();
+      for (const c of visible) c.selected = false;
+      return visible.length;
+    }, 'Выбор снят');
   });
 
   els.recalcTimingsBtn.addEventListener('click', () => recalcAllTimings());
   els.resetSessionBtn.addEventListener('click', resetSessionState);
 
-  // Clips grid delegation
-  els.clipsGrid.addEventListener('change', (e) => {
+  // Clips grid delegation (supports Shift+Click range selection)
+  els.clipsGrid.addEventListener('click', (e) => {
     const target = e.target;
-    if (target.dataset.action === 'toggle-select') {
-      const clip = state.clips.find((c) => c.id === target.dataset.clipId);
-      if (clip) {
-        clip.selected = target.checked;
+    if (target.dataset?.action === 'toggle-select') {
+      const clipId = target.dataset.clipId;
+      const clip = getClipById(clipId);
+      if (!clip) return;
+      const nextChecked = Boolean(target.checked);
+
+      if (e.shiftKey && state.lastSelectedAnchorId && state.lastSelectedAnchorId !== clipId) {
+        const visible = getVisibleClips();
+        const a = visible.findIndex((c) => c.id === state.lastSelectedAnchorId);
+        const b = visible.findIndex((c) => c.id === clipId);
+        if (a >= 0 && b >= 0) {
+          const lo = Math.min(a, b);
+          const hi = Math.max(a, b);
+          for (let i = lo; i <= hi; i++) visible[i].selected = nextChecked;
+          syncCardSelectionInPlace((id) => Boolean(getClipById(id)?.selected));
+          state.lastSelectedAnchorId = clipId;
+          updateExportBar();
+          saveSessionState();
+          return;
+        }
+      }
+
+      clip.selected = nextChecked;
+      state.lastSelectedAnchorId = clipId;
+      if (state.onlySelected) {
+        renderClipsGrid();
+      } else {
         const card = target.closest('.clip-card');
         if (card) {
           card.classList.toggle('is-selected', clip.selected);
           card.classList.toggle('is-unselected', !clip.selected);
         }
-        updateExportBar();
-        saveSessionState();
       }
+      updateExportBar();
+      saveSessionState();
+      return;
     }
-  });
 
-  els.clipsGrid.addEventListener('click', (e) => {
-    if (e.target.closest('[data-stop-preview]')) return;
-    const actionEl = e.target.closest('[data-action]');
+    if (target.closest('[data-stop-preview]')) return;
+    const actionEl = target.closest('[data-action]');
     if (!actionEl) return;
     const action = actionEl.dataset.action;
     const clipId = actionEl.dataset.clipId;
@@ -3401,39 +4050,51 @@ function bindEvents() {
     }
   });
 
-  // Hover/focus prefetch on clip cards (150ms debounce)
+  // Hover/focus prefetch on clip cards (deduplicated per card + 150ms debounce)
   els.clipsGrid.addEventListener(
-    'mouseenter',
+    'pointerover',
     (e) => {
       const card = e.target.closest?.('.clip-card');
       if (!card || state.isAnalyzing || state.isExporting) return;
+      if (e.relatedTarget && card.contains(e.relatedTarget)) return;
       const clipId = card.dataset.clipId;
+      if (clipId === state.preview.lastHoverCardId) return;
+      state.preview.lastHoverCardId = clipId;
       clearTimeout(state.preview.hoverTimer);
       state.preview.hoverTimer = setTimeout(() => {
-        const clip = state.clips.find((c) => c.id === clipId);
+        const clip = getClipById(clipId);
         if (clip && !state.isAnalyzing && !state.isExporting) {
           prefetchPreviewClip(clip);
         }
       }, 150);
     },
-    true,
   );
 
   els.clipsGrid.addEventListener(
-    'mouseleave',
+    'pointerout',
     (e) => {
-      if (e.target.closest?.('.clip-card')) {
-        clearTimeout(state.preview.hoverTimer);
+      const card = e.target.closest?.('.clip-card');
+      if (!card) return;
+      if (e.relatedTarget && card.contains(e.relatedTarget)) return;
+      if (card.dataset.clipId === state.preview.lastHoverCardId) {
+        state.preview.lastHoverCardId = null;
       }
+      clearTimeout(state.preview.hoverTimer);
     },
-    true,
   );
 
   els.clipsGrid.addEventListener('focusin', (e) => {
     const card = e.target.closest?.('.clip-card');
     if (!card || state.isAnalyzing || state.isExporting) return;
-    const clip = state.clips.find((c) => c.id === card.dataset.clipId);
-    if (clip) prefetchPreviewClip(clip);
+    if (e.relatedTarget && card.contains(e.relatedTarget)) return;
+    const clipId = card.dataset.clipId;
+    clearTimeout(state.preview.focusTimer);
+    state.preview.focusTimer = setTimeout(() => {
+      const clip = getClipById(clipId);
+      if (clip && !state.isAnalyzing && !state.isExporting) {
+        prefetchPreviewClip(clip);
+      }
+    }, 150);
   });
 
   els.clipsGrid.addEventListener('error', (e) => {
@@ -3494,15 +4155,15 @@ function bindEvents() {
 
   // Preview modal events
   els.previewSourceTab.addEventListener('click', () => {
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
+    const clip = getClipById(state.preview.clipId);
     if (!clip) return;
     state.preview.mode = 'source';
     applyPreviewMode(clip);
   });
 
   els.previewExportedTab.addEventListener('click', () => {
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
-    if (!clip || !clip.exported) return;
+    const clip = getClipById(state.preview.clipId);
+    if (!hasCurrentRender(clip)) return;
     state.preview.mode = 'exported';
     applyPreviewMode(clip);
   });
@@ -3510,7 +4171,7 @@ function bindEvents() {
   els.previewPlayBtn.addEventListener('click', () => {
     if (els.previewVideo.paused) {
       els.previewEndedOverlay.hidden = true;
-      els.previewVideo.play().catch(() => {});
+      playPreview();
     } else {
       state.preview.autoplayPending = false;
       els.previewVideo.pause();
@@ -3538,24 +4199,66 @@ function bindEvents() {
   });
 
   els.previewRetryBtn.addEventListener('click', () => {
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
+    const clip = getClipById(state.preview.clipId);
     if (clip) applyPreviewMode(clip);
   });
 
   els.previewVideo.addEventListener('play', syncPreviewPlayIcon);
   els.previewVideo.addEventListener('pause', syncPreviewPlayIcon);
 
+  els.previewVideo.addEventListener('click', () => {
+    els.previewPlayBtn.click();
+  });
+
+  if (els.previewPrevBtn) {
+    els.previewPrevBtn.addEventListener('click', () => stepPreviewClip(-1));
+  }
+  if (els.previewNextBtn) {
+    els.previewNextBtn.addEventListener('click', () => stepPreviewClip(1));
+  }
+
+  if (els.previewSpeedGroup) {
+    els.previewSpeedGroup.addEventListener('click', (e) => {
+      const btn = e.target.closest('.preview-speed-btn');
+      if (!btn) return;
+      const rate = Number(btn.dataset.speed) || 1;
+      state.preview.playbackRate = rate;
+      els.previewVideo.playbackRate = rate;
+      syncPreviewSpeedUI();
+    });
+  }
+
+  if (els.previewScrubberMarkers) {
+    els.previewScrubberMarkers.addEventListener('click', (e) => {
+      const marker = e.target.closest('.scrubber-marker');
+      if (!marker) return;
+      e.stopPropagation();
+      const seekS = Math.max(0, Number(marker.dataset.seekS) || 0);
+      els.previewEndedOverlay.hidden = true;
+      els.previewVideo.currentTime = seekS;
+    });
+  }
+
   els.previewVideo.addEventListener('canplay', () => {
+    if (!isCurrentPreview() || els.previewVideo.error || els.previewVideo.readyState < 3) return;
     els.previewLoadingOverlay.hidden = true;
     els.previewErrorOverlay.hidden = true;
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
+    els.previewStage.classList.remove('is-loading');
+    els.previewVideo.playbackRate = Number(state.preview.playbackRate) || 1;
+    const clip = getClipById(state.preview.clipId);
     if (clip && state.preview.autoplayPending && !els.previewModal.hidden && els.previewEndedOverlay.hidden) {
       state.preview.autoplayPending = false;
-      els.previewVideo.play().catch(() => {});
+      playPreview();
+    }
+    if (clip && state.preview.mode !== 'exported') {
+      if (state.preview.playingKey !== getPreviewKey(clip)) return;
+      markPreviewReady(clip, state.preview.playingKey);
+      refinePreviewMarkers(clip);
     }
   });
 
   els.previewVideo.addEventListener('waiting', () => {
+    if (!isCurrentPreview() || els.previewVideo.readyState >= 3) return;
     if (!els.previewModal.hidden && els.previewErrorOverlay.hidden) {
       els.previewLoadingText.textContent = 'Буферизация…';
       els.previewLoadingOverlay.hidden = false;
@@ -3563,11 +4266,16 @@ function bindEvents() {
   });
 
   els.previewVideo.addEventListener('playing', () => {
+    if (!isCurrentPreview() || els.previewVideo.paused) return;
     els.previewLoadingOverlay.hidden = true;
+    els.previewStage.classList.remove('is-loading');
   });
 
   els.previewVideo.addEventListener('error', () => {
-    if (!els.previewVideo.getAttribute('src')) return;
+    if (!isCurrentPreview() || !els.previewVideo.error) return;
+    if (state.preview.readyKeys.delete(state.preview.playingKey)) refreshClipCard(state.preview.clipId);
+    cancelMarkerRefinement();
+    els.previewStage.classList.remove('is-loading');
     els.previewLoadingOverlay.hidden = true;
     const err = els.previewVideo.error;
     const msg =
@@ -3581,7 +4289,8 @@ function bindEvents() {
   });
 
   els.previewVideo.addEventListener('timeupdate', () => {
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
+    if (!isCurrentPreview()) return;
+    const clip = getClipById(state.preview.clipId);
     if (!clip) return;
     const v = els.previewVideo;
     const dur = Math.max(
@@ -3599,12 +4308,13 @@ function bindEvents() {
   });
 
   els.previewVideo.addEventListener('ended', () => {
+    if (!isCurrentPreview() || !els.previewVideo.ended) return;
     els.previewEndedOverlay.hidden = false;
   });
 
   els.previewScrubber.addEventListener('input', () => {
     state.preview.draggingScrubber = true;
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
+    const clip = getClipById(state.preview.clipId);
     if (!clip) return;
     const v = els.previewVideo;
     const ratio = Number(els.previewScrubber.value) / 1000;
@@ -3639,7 +4349,7 @@ function bindEvents() {
   });
 
   els.previewOpenFolderBtn.addEventListener('click', () => {
-    const clip = state.clips.find((c) => c.id === state.preview.clipId);
+    const clip = getClipById(state.preview.clipId);
     const dir = clip?.exported?.outputPath
       ? clip.exported.outputPath.replace(/[\\/][^\\/]+$/, '')
       : state.lastOutputDir;
@@ -3685,8 +4395,14 @@ function bindEvents() {
     flushLocalPrefs();
   });
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts & modal focus trap
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      const topModal = getTopVisibleModal();
+      if (topModal) trapModalFocus(e, topModal);
+      return;
+    }
+
     if (e.key === 'Escape') {
       if (!els.recentPopover.hidden) toggleRecentPopover(false);
       else if (!els.settingsModal.hidden) closeModal('settingsModal');
@@ -3753,11 +4469,11 @@ function init() {
   loadRecentSources();
   const restored = loadSessionState();
 
-  const initialInput =
-    state.analyzeResult?.sourceType === 'twitch_clip'
-      ? state.analyzeResult?.twitchMeta?.canonicalUrl || state.displaySource || state.videoPath
+  if (restored) {
+    els.videoPathInput.value = isClipMode()
+      ? state.analyzeResult.twitchMeta?.canonicalUrl || state.displaySource || state.videoPath
       : state.videoPath;
-  els.videoPathInput.value = initialInput;
+  }
   syncSourceModeUI();
   updateTwitchBadge();
   updateAdvancedIndicator();
@@ -3779,8 +4495,15 @@ function init() {
     renderVodMeta(state.analyzeResult);
     renderMatchTabs();
     renderClipsGrid();
+    if (hasAnyMissingScores(state.clips)) {
+      showApiBanner({
+        kind: 'warn',
+        title: 'Сохранённая сессия устарела:',
+        message: 'Баллы крутизны отсутствуют — нажмите «Найти киллы», чтобы пересчитать оценки.',
+        showMatchHint: false,
+      });
+    }
   }
-  updateButtonsState();
   updateExportBar();
 
   loadHealth();

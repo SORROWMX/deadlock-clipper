@@ -31,10 +31,25 @@ Write-Host "=== Сборка архива: $zipName ===" -ForegroundColor Cyan
 try {
     New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
 
-    # Copy core project files (strictly NO personal data, cache, thumbs, previews, output, dist)
-    Copy-Item -Path (Join-Path $RootDir "src") -Destination (Join-Path $pkgDir "src") -Recurse -Force
-    Copy-Item -Path (Join-Path $RootDir "public") -Destination (Join-Path $pkgDir "public") -Recurse -Force
-    Copy-Item -Path (Join-Path $RootDir "scripts") -Destination (Join-Path $pkgDir "scripts") -Recurse -Force
+    # Copy core project files (strictly NO personal data, cache, thumbs, previews, output, dist, or stray *.tmp/*.bak/*.orig)
+    foreach ($dirName in @("src", "public", "scripts")) {
+        $srcDir = Join-Path $RootDir $dirName
+        $dstDir = Join-Path $pkgDir $dirName
+        New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+        Get-ChildItem -Path $srcDir -Recurse -File | Where-Object { $_.Extension -notin @(".tmp", ".bak", ".orig") } | ForEach-Object {
+            $rel = $_.FullName.Substring($srcDir.Length).TrimStart('\', '/')
+            $targetFile = Join-Path $dstDir $rel
+            $targetParent = Split-Path -Parent $targetFile
+            if (-not (Test-Path $targetParent)) { New-Item -ItemType Directory -Force -Path $targetParent | Out-Null }
+            Copy-Item -Path $_.FullName -Destination $targetFile -Force
+        }
+    }
+
+    $testFile = Join-Path $RootDir "test\clipper.test.js"
+    if (Test-Path -LiteralPath $testFile) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $pkgDir "test") | Out-Null
+        Copy-Item -LiteralPath $testFile -Destination (Join-Path $pkgDir "test\clipper.test.js")
+    }
 
     foreach ($f in @("package.json", "start.bat", "install.bat", "README.md")) {
         $srcF = Join-Path $RootDir $f
@@ -69,11 +84,8 @@ try {
             if (-not (Test-Path $portableNode)) {
                 Write-Host "  [INFO] Скачиваю портативный node.exe для полного архива..." -ForegroundColor Yellow
                 $tmpNodeRoot = Join-Path $stageRoot "node-dl"
+                . (Join-Path $PSScriptRoot 'downloads.ps1')
                 New-Item -ItemType Directory -Force -Path $tmpNodeRoot | Out-Null
-                $index = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json" -TimeoutSec 15
-                $lts = $index | Where-Object { $_.lts -ne $false -and $_.version -match '^v22\.' } | Select-Object -First 1
-                if (-not $lts) { $lts = $index | Where-Object { $_.lts -ne $false } | Select-Object -First 1 }
-                $nodeVer = [string]$lts.version
                 $nodeUrl = "https://nodejs.org/dist/$nodeVer/node-$nodeVer-win-x64.zip"
                 $nodeZip = Join-Path $tmpNodeRoot "node.zip"
                 $curlExe = Get-Command "curl.exe" -ErrorAction SilentlyContinue
@@ -83,6 +95,7 @@ try {
                 } else {
                     Invoke-WebRequest -Uri $nodeUrl -OutFile $nodeZip -UseBasicParsing
                 }
+                Assert-DownloadHash $nodeZip $nodeSha256
                 Expand-Archive -Path $nodeZip -DestinationPath (Join-Path $tmpNodeRoot "ext") -Force
                 $foundNode = Get-ChildItem -Path (Join-Path $tmpNodeRoot "ext") -Recurse -Filter "node.exe" | Select-Object -First 1
                 if (-not $foundNode) { throw "node.exe не найден в архиве Node.js" }

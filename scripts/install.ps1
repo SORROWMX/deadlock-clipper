@@ -122,16 +122,7 @@ if (-not $SkipNode) {
         New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
 
         try {
-            $nodeVer = "v22.14.0"
-            try {
-                $index = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json" -TimeoutSec 20
-                $lts = $index | Where-Object { $_.lts -ne $false -and $_.version -match '^v22\.' } | Select-Object -First 1
-                if (-not $lts) { $lts = $index | Where-Object { $_.lts -ne $false } | Select-Object -First 1 }
-                if ($lts -and $lts.version) { $nodeVer = [string]$lts.version }
-            } catch {
-                Write-Warning "Не удалось получить список версий nodejs.org, использую $nodeVer"
-            }
-
+            . (Join-Path $PSScriptRoot 'downloads.ps1')
             $nodeUrl = "https://nodejs.org/dist/$nodeVer/node-$nodeVer-win-x64.zip"
             Write-Host "  $nodeUrl"
 
@@ -147,6 +138,7 @@ if (-not $SkipNode) {
             }
 
             Write-Host "Распаковка Node.js $nodeVer..."
+            Assert-DownloadHash $zipPath $nodeSha256
             Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
             $foundNodeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "node.exe" | Select-Object -First 1
             if (-not $foundNodeExe) {
@@ -220,10 +212,12 @@ if (-not (Test-Path $settingsFile)) {
     Write-Host "[OK] Создан чистый data\settings.json"
 }
 
-# 4. Verify bundled heroes fallback
+# 4. Verify bundled heroes fallback (required for offline hero names)
 $heroesDefault = Join-Path $RootDir "src\heroes-default.json"
 if (Test-Path $heroesDefault) {
     Write-Host "[OK] Оффлайн-словарь героев на месте: src\heroes-default.json" -ForegroundColor Green
+} else {
+    throw "Отсутствует обязательный файл src\heroes-default.json. Переустановите архив программы."
 }
 
 # 5. Optional Desktop shortcut
