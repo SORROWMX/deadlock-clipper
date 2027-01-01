@@ -3031,6 +3031,17 @@ body.is-clip-mode #recalcTimingsBtn {
   padding-bottom: 8px;
 }
 
+#updateNotes {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 120px;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+#updateNotes + .settings-limit-row { flex-wrap: wrap; }
+
 .settings-section-head {
   display: flex;
   align-items: center;

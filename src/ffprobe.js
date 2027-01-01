@@ -9,7 +9,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const ROOT = path.resolve(__dirname, '..');
-export const DATA_DIR = path.join(ROOT, 'data');
+export const INSTALL_ROOT = process.env.CLIPPER_INSTALL_ROOT || ROOT;
+export const DATA_DIR = path.join(INSTALL_ROOT, 'data');
 export const CACHE_DIR = path.join(DATA_DIR, 'cache');
 export const SEGMENTS_DIR = path.join(CACHE_DIR, 'segments');
 export const THUMBS_DIR = path.join(DATA_DIR, 'thumbs');
@@ -21,7 +22,7 @@ export const SHARED_BIN_DIR = process.env.LOCALAPPDATA
   : '';
 
 export function resolveBinary(exeName) {
-  const localCandidate = path.join(ROOT, 'bin', exeName);
+  const localCandidate = path.join(INSTALL_ROOT, 'bin', exeName);
   if (fs.existsSync(localCandidate)) return localCandidate;
 
   if (SHARED_BIN_DIR) {

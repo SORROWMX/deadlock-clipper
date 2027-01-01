@@ -60,7 +60,7 @@ echo Starting Deadlock TikTok Clipper on http://localhost:%PORT% ...
 echo Node: %NODE_EXE%
 if "%NO_BROWSER%"=="0" start "" /b cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:%PORT%"
 
-"%NODE_EXE%" "%~dp0src\server.js"
+"%NODE_EXE%" "%~dp0launcher.mjs"
 set "EXIT_CODE=%ERRORLEVEL%"
 
 if not "%EXIT_CODE%"=="0" (

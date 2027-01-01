@@ -196,5 +196,5 @@ export function createMatchWaiting({
     arm();
   }
 
-  return { start, create, get, cancel, stop };
+  return { start, create, get, cancel, stop, busy: () => Boolean(active) };
 }

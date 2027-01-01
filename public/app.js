@@ -778,6 +778,78 @@ async function checkServerStaleness() {
   }
 }
 
+let offeredRelease, updating = false;
+async function checkUpdates(manual = false) {
+  const check = $('checkUpdate'), install = $('installUpdate'), status = $('updateStatus');
+  if (check.disabled || updating) return;
+  check.disabled = true;
+  status.textContent = 'Проверяем версию…';
+  try {
+    const info = await apiFetch('/api/version');
+    $('currentVersion').textContent = 'v' + info.version;
+    if (info.rolledBack && !manual) {
+      status.textContent = 'Обновление не запустилось. Восстановлена предыдущая версия.';
+      showToast(status.textContent, 'warn', 10000);
+      return;
+    }
+    if (!info.portable && !manual) {
+      status.textContent = 'Автоустановка доступна в сборке, запущенной через start.bat.';
+      return;
+    }
+    const { release, portable } = await apiFetch('/api/updates' + (manual ? '?manual=1' : ''));
+    offeredRelease = release;
+    install.hidden = !portable || !release;
+    $('updateBanner').hidden = !release || manual || !$('settingsModal').hidden;
+    $('updateNotes').hidden = !release;
+    $('updateNotes').textContent = release?.notes || '';
+    if (!release) {
+      status.textContent = 'Установлена актуальная версия.';
+      return;
+    }
+    const label = 'Доступна версия v' + release.version + ' · ' + Math.ceil(release.size / 1024) + ' КБ';
+    $('updateHeadline').textContent = label;
+    status.textContent = label + (portable ? '' : '. Для обновления рабочей копии используйте Git.');
+  } catch (error) {
+    status.textContent = 'Не удалось проверить обновления. ' + error.message;
+  } finally { check.disabled = false; }
+}
+
+async function installUpdate() {
+  if (!offeredRelease || updating) return;
+  if (state.isAnalyzing || state.isExporting || state.roster.busy) {
+    return showToast('Дождитесь завершения текущей задачи.', 'warn');
+  }
+  updating = true;
+  const status = $('updateStatus');
+  $('installUpdate').disabled = $('checkUpdate').disabled = true;
+  try {
+    flushSessionState();
+    saveLocalPrefs();
+    status.textContent = 'Загружаем и проверяем обновление…';
+    const response = await apiFetch('/api/updates/install', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Clipper-Update': 'install' },
+      body: JSON.stringify({ version: offeredRelease.version }),
+    });
+    status.textContent = 'Перезапускаем приложение…';
+    for (let i = 0; i < 80; i++) {
+      await new Promise(resolve => setTimeout(resolve, 750));
+      const current = await apiFetch('/api/version', { signal: AbortSignal.timeout(1500) }).catch(() => null);
+      if (current && current.startedAt !== response.startedAt) {
+        flushSessionState();
+        location.reload();
+        return;
+      }
+    }
+    throw new Error('Сервер не ответил. Запустите start.bat.');
+  } catch (error) {
+    status.textContent = 'Не удалось обновить приложение. ' + error.message;
+    showToast(status.textContent, 'warn', 8000);
+  } finally {
+    updating = false;
+    $('installUpdate').disabled = $('checkUpdate').disabled = false;
+  }
+}
+
 // Settings & Cache Modal
 let armedClearBtn = null;
 let armedClearTimer = null;
@@ -4580,6 +4652,13 @@ function bindEvents() {
 
   // Header settings & stale banner & cancel job
   els.settingsBtn.addEventListener('click', openSettingsModal);
+  $('reviewUpdate').addEventListener('click', () => {
+    $('updateBanner').hidden = true;
+    openSettingsModal();
+  });
+  $('dismissUpdate').addEventListener('click', () => { $('updateBanner').hidden = true; });
+  $('checkUpdate').addEventListener('click', () => checkUpdates(true));
+  $('installUpdate').addEventListener('click', installUpdate);
   els.staleCheckBtn.addEventListener('click', checkServerStaleness);
   els.cancelJobBtn.addEventListener('click', cancelActiveJob);
   els.saveCacheLimitBtn.addEventListener('click', handleSaveCacheLimit);
@@ -4720,6 +4799,7 @@ function init() {
   loadCapCutStatus();
   loadAccounts();
   resumeActiveJobIfAny();
+  checkUpdates();
 }
 
 init();

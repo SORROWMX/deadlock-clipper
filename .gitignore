@@ -1,4 +1,5 @@
 data/
+.clipper-updates/
 bin/
 dist/
 output/

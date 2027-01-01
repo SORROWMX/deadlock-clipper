@@ -37,6 +37,11 @@
       </div>
     </header>
 
+    <div class="stale-banner" id="updateBanner" hidden role="status">
+      <strong id="updateHeadline"></strong>
+      <button type="button" class="btn btn-secondary btn-sm" id="reviewUpdate">Посмотреть обновление</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="dismissUpdate">Позже</button>
+    </div>
     <!-- Stale Server Banner -->
     <div class="stale-banner" id="staleServerBanner" hidden role="status">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -898,6 +903,18 @@
       </div>
 
       <div class="settings-modal-body">
+        <section class="settings-section">
+          <div class="settings-section-head">
+            <h3 class="settings-section-title">Обновления</h3>
+            <span class="settings-section-sub mono" id="currentVersion"></span>
+          </div>
+          <div id="updateStatus" role="status" class="field-hint">Проверяем версию…</div>
+          <div id="updateNotes" hidden></div>
+          <div class="settings-limit-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="checkUpdate">Проверить обновления</button>
+            <button type="button" class="btn btn-primary btn-sm" id="installUpdate" hidden>Обновить и перезапустить</button>
+          </div>
+        </section>
         <!-- Section 1: Twitch segment disk cache limit -->
         <section class="settings-section">
           <div class="settings-section-head">

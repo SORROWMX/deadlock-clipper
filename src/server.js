@@ -29,6 +29,7 @@ import {
 } from './deadlock-api.js';
 import { analyzeVod, switchMatchPlayer } from './auto-detect.js';
 import { createMatchWaiting } from './match-waiting.js';
+import { VERSION, latest, newer, portable, stageUpdate } from './updates.js';
 import {
   exportClip,
   canCopyVideo,
@@ -129,9 +130,11 @@ const MIME_TYPES = {
 // ---------------------------------------------------------------------------
 
 const jobs = new Map();
+let installing = false;
 const JOB_TTL_MS = 60 * 60 * 1000;
 
 function createJob(type) {
+  if (installing) throw new Error('Выполняется обновление приложения.');
   const id = crypto.randomBytes(8).toString('hex');
   const controller = new AbortController();
   const job = {
@@ -454,7 +457,7 @@ async function serveStatic(req, res, pathname) {
   const ext = path.extname(fullPath).toLowerCase();
   const contentType = getContentTypeForFile(fullPath);
   const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
-  const cacheControl = pathname === '/' || ext === '.html' ? 'no-cache' : 'public, max-age=60';
+  const cacheControl = ['.html', '.css', '.js'].includes(ext) ? 'no-cache' : 'public, max-age=60';
 
   if (req.headers['if-none-match'] === etag) {
     res.writeHead(304, {
@@ -606,6 +609,54 @@ async function servePreview(req, res, rawTarget, startS, endS, padS, background)
 async function handleApi(req, res, url) {
   const pathname = url.pathname;
   const method = req.method || 'GET';
+
+  if (method === 'GET' && pathname === '/api/version') {
+    sendJson(res, 200, { version: VERSION, portable, rolledBack: process.env.CLIPPER_ROLLBACK === '1', startedAt: STARTED_AT });
+    return;
+  }
+  if (installing && method !== 'GET' && method !== 'HEAD') {
+    sendJson(res, 409, { error: 'Выполняется обновление приложения.' });
+    return;
+  }
+  if (method === 'GET' && pathname === '/api/updates') {
+    const release = await latest(url.searchParams.get('manual') === '1');
+    sendJson(res, 200, { version: VERSION, portable, release: newer(release.version, VERSION) ? release : null });
+    return;
+  }
+  if (method === 'POST' && pathname === '/api/updates/install') {
+    const host = req.headers.host;
+    if (!['localhost:' + PORT, '127.0.0.1:' + PORT].includes(host) ||
+        req.headers.origin !== 'http://' + host || req.headers['x-clipper-update'] !== 'install') {
+      sendJson(res, 403, { error: 'Обновление доступно только из приложения.' });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (!portable || installing || [...jobs.values()].some(j => j.status === 'running') || waiting.busy()) {
+      sendJson(res, 409, { error: 'Завершите анализ или экспорт и повторите обновление в установленной сборке.' });
+      return;
+    }
+    installing = true;
+    try {
+      const id = await stageUpdate(body.version);
+      if (waiting.busy()) throw new Error('Идёт проверка матча. Повторите обновление позже.');
+      waiting.stop();
+      process.send({ type: 'activate', id }, error => {
+        if (error) {
+          installing = false;
+          waiting.start().catch(err => console.error(err.message));
+          sendJson(res, 500, { error: 'Не удалось запустить обновление.' });
+          return;
+        }
+        sendJson(res, 202, { restarting: true, startedAt: STARTED_AT });
+        server.close(() => process.exit(75));
+        setTimeout(() => process.exit(75), 3000).unref();
+      });
+    } catch (error) {
+      installing = false;
+      sendJson(res, 502, { error: error.message });
+    }
+    return;
+  }
 
   // GET /api/health
   if (method === 'GET' && pathname === '/api/health') {
@@ -1795,6 +1846,10 @@ server.listen(PORT, '127.0.0.1', async () => {
   // Only the instance that actually acquired the port may resume saved work.
   waitingStarted = waiting.start();
   waitingStarted.catch(error => console.error('Cannot restore match queue:', error.message));
+  if (process.send && process.env.CLIPPER_INSTALL_ROOT) {
+    await waitingStarted.catch(() => {});
+    process.send({ type: 'ready' });
+  }
   const ver = await getFfmpegVersion();
   const enc = await probeEncoders();
   console.log(`[deadlock-clipper] http://localhost:${PORT}`);
@@ -1814,3 +1869,4 @@ function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+if (process.send && process.env.CLIPPER_INSTALL_ROOT) process.on('disconnect', shutdown);
