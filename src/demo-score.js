@@ -47,6 +47,9 @@ export function alignDeaths(info, events) {
 export function summarizeDemo(info, [events, damage, heavy, interrupts, health], items) {
   const catalog = new Map(items.map(item => [item.id,item]));
   const aligned = alignDeaths(info,events);
+  // Metadata truncates both deaths to the same second. Only a strictly
+  // earlier death tick proves that the attacker was already dead.
+  const deathTicks = new Map(aligned.map(d => [key(d.time,d.victim),d.event.tick]));
   const heroes = new Set(aligned.flatMap(({event:e}) => [e.entindex_victim,e.entindex_attacker]));
   const hits = new Map();
   for (const d of damage) {
@@ -77,6 +80,7 @@ export function summarizeDemo(info, [events, damage, heavy, interrupts, health],
     const interrupted = interrupts.some(h => h.entindex_victim === v && h.entindex_interrupter === a &&
       h.tick <= tick && h.tick >= tick-3*TICKS && catalog.get(h.ability_id_interrupted)?.ability_type === 'ultimate');
     facts[key(time,victim)] = {
+      diedEarlierThisSecond: deathTicks.get(key(time,attacker)) < tick,
       attacker, method, interrupted, lowHp: hp?.hp > 0 && hp.hp < hp.max_hp * 0.1,
       share: total > 0 && total >= lethal[0].victim_health_max/2 ? own/total : null,
     };
@@ -94,7 +98,9 @@ export function rescore(metadata, accountId, groups, facts) {
     if (!group.length || group.some(k => !k)) continue;
     const enriched = group.map(k => {
       const demo = facts[key(k.gameTimeS,k.victimSlot)];
-      return demo?.attacker === player.player_slot ? {...k,demo,killMethod:demo.method ?? k.killMethod} : k;
+      if (demo?.attacker !== player.player_slot) return k;
+      return {...k,demo,killMethod:demo.method ?? k.killMethod,
+        isPostDeath:k.isPostDeath || demo.diedEarlierThisSecond};
     });
     const demoKills = enriched.filter(k => k.demo).length;
     if (demoKills) results.push({id,demoKills,...scoreClipHighlight({},enriched)});

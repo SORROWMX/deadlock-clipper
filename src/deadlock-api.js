@@ -854,7 +854,7 @@ const TAG_PRIORITY = {
   'Соло-урон': 77,
   'Добивание': 76,
   'Ваншот': 100,
-  'После смерти': 98,
+  'После смерти': 101,
   'Размен': 95,
   'Мид-босс ±35 с': 60,
   'Мили': 85,
@@ -990,10 +990,12 @@ export function scoreClipHighlight(clip, kills) {
     scoreReasons.push({ label: 'Размен', pts: -18 });
     tagSet.add('Размен');
   }
-  if (list.some((k) => k.isPostDeath) && !list.some((k) => !k.isPostDeath)) {
-    score -= 22;
-    scoreReasons.push({ label: 'После смерти', pts: -22 });
+  if (list.some(k => k.isPostDeath)) {
     tagSet.add('После смерти');
+    if (list.every(k => k.isPostDeath)) {
+      score -= 22;
+      scoreReasons.push({ label: 'После смерти', pts: -22 });
+    }
   }
 
   const clampedScore = Math.max(1, Math.min(100, Math.round(score)));

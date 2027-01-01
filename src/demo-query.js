@@ -9,7 +9,7 @@ import { createTaskLimiter } from './analysis-pool.js';
 import { summarizeDemo, rescore } from './demo-score.js';
 
 const endpoint = 'https://api.deadlock-api.com/v1/matches/demo/query';
-const version = 1;
+const version = 2;
 let catalog;
 
 async function request(url, signal, options = {}) {

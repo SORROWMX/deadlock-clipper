@@ -1701,10 +1701,15 @@ export function isMatchOffsetCalibrated(calibration, offsetTable, pauseSource = 
 export function matchPauseTable(records) {
   if (!Array.isArray(records)) return null;
   const completed = new Map();
+  const seen = new Set();
   for (const row of records) {
     const time = row?.game_time_s, duration = row?.pause_duration_s;
     if (!Number.isFinite(time) || time < 0 || !Number.isFinite(duration) || duration <= 0) continue;
-    completed.set(time, Math.max(completed.get(time) || 0, duration));
+    // Deduplicate identical pause records while summing distinct consecutive pauses at the same game second.
+    const key = `${time}:${duration}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    completed.set(time, (completed.get(time) || 0) + duration);
   }
   if (records.length && !completed.size) return null;
   const table = [{ fromGameTimeS: 0, offsetS: 0, pauseDeltaS: 0 }];

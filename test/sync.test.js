@@ -5,6 +5,12 @@ import { resolveOffsetFromTable } from '../src/deadlock-api.js';
 import { alignClipMarkers } from '../src/capcut-export.js';
 import { clipHudOnsets, scoreKillHud, scoreWideKillHud, wideHudOnsets } from '../src/hud-score.js';
 
+test('distinct pauses at one game second accumulate without counting repeated records', () => {
+  const table = matchPauseTable([0,12,5,12,5].map(pause_duration_s => ({game_time_s:100,pause_duration_s})));
+  assert.equal(resolveOffsetFromTable(table,0,99),0);
+  assert.equal(resolveOffsetFromTable(table,0,101),17);
+});
+
 test('pause records add elapsed time once and preserve game time', () => {
   const rows = [[1145, 5], [738, 0], [738, 13], [1145, 0], [738, 13]];
   const table = matchPauseTable(rows.map(([game_time_s, pause_duration_s]) =>

@@ -3431,6 +3431,15 @@ function prefetchAdjacentClips(clipId) {
 }
 
 function syncPreviewHeaderState(clip) {
+  els.previewSubtitle.textContent = [`#${clip.matchId} ${clip.heroName || ''}`.trim(),
+    clip.tags?.includes('После смерти') && 'После смерти'].filter(Boolean).join(' · ');
+  const score = getClipScore(clip);
+  els.previewScoreBadge.hidden = !Number.isFinite(score);
+  if (Number.isFinite(score)) {
+    els.previewScoreBadge.textContent = String(Math.round(score));
+    els.previewScoreBadge.className = `score-num preview-score-num ${getScoreTierClass(score)}${isTradeClip(clip) ? ' is-trade' : ''}`;
+    els.previewScoreBadge.title = formatScoreTooltip(clip);
+  }
   const visible = getVisibleClips();
   const idx = visible.findIndex((c) => c.id === clip.id);
   if (idx >= 0 && visible.length > 0) {
@@ -3614,17 +3623,6 @@ function openPreviewModal(clipId, mode = 'source') {
   state.preview.mode = mode === 'exported' && hasCurrentRender(clip) ? 'exported' : 'source';
 
   els.previewModalTitle.textContent = `${getMultiBadgeText(clip)} · ${clip.gameClock || formatClock(clip.gameTimeS)}`;
-  els.previewSubtitle.textContent = `#${clip.matchId} ${clip.heroName || ''}`.trim();
-  const previewScore = getClipScore(clip);
-  if (Number.isFinite(previewScore)) {
-    const hasTradeTag = Array.isArray(clip.tags) && clip.tags.includes('Размен');
-    els.previewScoreBadge.textContent = String(Math.round(previewScore));
-    els.previewScoreBadge.className = `score-num preview-score-num ${getScoreTierClass(previewScore)}${hasTradeTag ? ' is-trade' : ''}`;
-    els.previewScoreBadge.title = formatScoreTooltip(clip);
-    els.previewScoreBadge.hidden = false;
-  } else {
-    els.previewScoreBadge.hidden = true;
-  }
 
   els.previewModeTabs.hidden = !hasCurrentRender(clip);
   els.previewEndedOverlay.hidden = true;

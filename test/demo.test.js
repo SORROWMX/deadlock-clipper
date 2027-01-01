@@ -19,6 +19,23 @@ const events = [640,7200,11700].map(tick => ({
 const damage = events.map(e => ({...e,health_lost:600,victim_health_new:0,victim_health_max:1000,ability_id:5}));
 const items = [{id:5,ability_type:'melee'},{id:6,ability_type:'ultimate'}];
 
+test('same-second trades use death ticks, including reverse order and exact ties', () => {
+  const match = structuredClone(info);
+  match.players[0].death_details = [{game_time_s:150,killer_player_slot:2,death_duration_s:8}];
+  const groups = mergeKillsIntoClips(extractKillsForPlayer(match,101).kills,{matchId:42,offsetS:0});
+  for (const delta of [-45,0,45]) {
+    const reverse = {tick:11700+delta,entindex_attacker:79,entindex_victim:88};
+    const kills = [...events,reverse].sort((a,b) => a.tick-b.tick);
+    const facts = summarizeDemo(match,[kills,damage,[],[],[]],items);
+    const clip = rescore(match,101,groups,facts).at(-1);
+    assert.equal(clip.tags.includes('После смерти'),delta < 0);
+    assert.equal(clip.scoreReasons.some(r => r.pts === -22),delta < 0);
+  }
+  const mixed = scoreClipHighlight({},[{isPostDeath:true},{isTrade:true}]);
+  assert.equal(mixed.tags[0],'После смерти');
+  assert.ok(!mixed.scoreReasons.some(r => r.pts === -22));
+});
+
 test('Already completed POST needs a separate status GET and only trusted result URLs', {
   skip: !zlib.zstdCompressSync,
 }, async t => {
