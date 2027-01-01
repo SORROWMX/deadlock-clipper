@@ -5,8 +5,10 @@ import { readStoredJson, serializeUpdates } from './json-store.js';
 export const DEFAULT_SEGMENT_CACHE_MAX_MB = 1536;
 export const MIN_SEGMENT_CACHE_MAX_MB = 128;
 export const MAX_SEGMENT_CACHE_MAX_MB = 10240;
+export const DEFAULT_TOTAL_CACHE_MAX_MB = 3072;
 
 const DEFAULT_SETTINGS = {
+  totalCacheMaxMb: DEFAULT_TOTAL_CACHE_MAX_MB,
   segmentCacheMaxMb: DEFAULT_SEGMENT_CACHE_MAX_MB,
 };
 
@@ -21,7 +23,9 @@ export function clampSegmentCacheMaxMb(value) {
 function normalizeSettings(raw) {
   const obj = raw && typeof raw === 'object' ? raw : {};
   const maxMb = clampSegmentCacheMaxMb(obj.segmentCacheMaxMb ?? DEFAULT_SEGMENT_CACHE_MAX_MB);
+  const total = Number(obj.totalCacheMaxMb ?? DEFAULT_TOTAL_CACHE_MAX_MB);
   return {
+    totalCacheMaxMb: Number.isFinite(total) ? Math.min(102400, Math.max(128, Math.round(total))) : DEFAULT_TOTAL_CACHE_MAX_MB,
     segmentCacheMaxMb: maxMb,
   };
 }
@@ -54,8 +58,13 @@ export const saveSettings = serializeUpdates(async (patch = {}) => {
     nextMaxMb = clampSegmentCacheMaxMb(n);
   }
 
+  const totalCacheMaxMb = Number(patch.totalCacheMaxMb ?? current.totalCacheMaxMb);
+  if (!Number.isFinite(totalCacheMaxMb) || totalCacheMaxMb < 128 || totalCacheMaxMb > 102400) {
+    throw new Error('Общий лимит кэша должен быть от 128 до 102400 МБ');
+  }
   const next = {
     ...raw,
+    totalCacheMaxMb: Math.round(totalCacheMaxMb),
     segmentCacheMaxMb: nextMaxMb,
   };
 

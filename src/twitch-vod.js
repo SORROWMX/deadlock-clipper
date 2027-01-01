@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import {
-  ROOT, DATA_DIR, SEGMENTS_DIR, resolveBinary, runProcess, createAbortError,
+  ROOT, DATA_DIR, SEGMENTS_DIR, resolveBinary, runProcess, createAbortError, cacheActivity, touchCacheFile,
   throwIfAborted, readJsonSafe, writeJsonAtomic,
 } from './ffprobe.js';
 import { getSettings, DEFAULT_SEGMENT_CACHE_MAX_MB } from './settings.js';
@@ -30,7 +30,7 @@ let diskCacheScannedAt = 0;
 const pinnedSegmentPaths = new Map(); // normalized absPath -> refcount
 const pendingDeletes = new Map();
 
-async function removeUnusedSegment(filePath) {
+export async function removeUnusedSegment(filePath) {
   const key = path.resolve(filePath);
   if (pinnedSegmentPaths.has(key) || pendingDeletes.has(key)) return false;
   const removal = fsp.unlink(key).then(() => true, (err) => {
@@ -175,6 +175,7 @@ export function setSegmentDiskCacheMaxBytes(maxBytes) {
   if (!Number.isFinite(n) || n <= 0) return;
   segmentDiskCacheMaxBytes = Math.round(n);
   scheduleDiskEviction();
+  return evictionPromise;
 }
 
 export function getSegmentDiskCacheMaxBytes() {
@@ -700,61 +701,9 @@ export async function getSegmentCacheStats() {
   };
 }
 
-export async function clearSegmentCaches() {
+export function clearSegmentMemory() {
   segmentBufCache.clear();
   segmentCacheBytes = 0;
-  const { items } = await listDiskSegmentEntries();
-  const dirs = new Set();
-  let files = 0;
-  let bytes = 0;
-
-  for (const item of items) {
-    dirs.add(item.dirPath);
-    if (await removeUnusedSegment(item.fullPath)) {
-      files++;
-      bytes += item.size;
-    }
-  }
-
-  // Also clean any stray .tmp files inside SEGMENTS_DIR and empty vodId dirs
-  try {
-    const vodDirs = await fsp.readdir(SEGMENTS_DIR, { withFileTypes: true });
-    for (const d of vodDirs) {
-      if (!d.isDirectory()) continue;
-      const p = path.join(SEGMENTS_DIR, d.name);
-      dirs.add(p);
-      try {
-        const sub = await fsp.readdir(p);
-        for (const f of sub) {
-          if (f.endsWith('.tmp')) {
-            await removeUnusedSegment(path.join(p, f));
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  for (const dirPath of dirs) {
-    try {
-      const rest = await fsp.readdir(dirPath);
-      if (rest.length === 0) {
-        await fsp.rmdir(dirPath).catch(() => {});
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  await removeOrphanSlices().catch((err) => {
-    if (err.code !== 'ENOENT') console.warn('Temporary segment cleanup failed:', err.code);
-  });
-
-  await ensureDiskCacheAccounting(true);
-  return { files, bytes };
 }
 
 async function writeSegmentToDisk(diskPath, buf) {
@@ -771,6 +720,7 @@ async function writeSegmentToDisk(diskPath, buf) {
     await fsp.writeFile(tmpPath, buf);
     await fsp.rename(tmpPath, diskPath);
     updateDiskEntry(diskPath, buf.length);
+    cacheActivity.emit('write');
     scheduleDiskEviction();
   } catch (err) {
     console.warn('Segment cache write failed:', err.code);
@@ -1238,11 +1188,13 @@ async function loadClip(slug, signal) {
     throwIfAborted(signal);
     if (saved?.version === 1 && saved.slug === slug && saved.size === st.size &&
         saved.mtimeMs === st.mtimeMs && saved.meta?.clipId) {
+      await touchCacheFile(metaPath);
       return { ...saved.meta, filePath: targetPath, cached: true };
     }
   }
 
   async function remember(metadata, cached) {
+    cacheActivity.emit('write');
     // Only persist public metadata. The signed playback URL expires and belongs in memory only.
     const { downloadUrl, ...publicMeta } = metadata;
     try {

@@ -306,6 +306,7 @@ const els = {
   // Settings & Cache modal
   settingsModal: $('settingsModal'),
   settingsCacheLimitInput: $('settingsCacheLimitInput'),
+  settingsTotalLimitInput: $('settingsTotalLimitInput'),
   saveCacheLimitBtn: $('saveCacheLimitBtn'),
   cacheTotalLabel: $('cacheTotalLabel'),
   refreshCacheStatsBtn: $('refreshCacheStatsBtn'),
@@ -873,6 +874,7 @@ function disarmClearButton() {
 }
 
 function renderSettingsUI(s) {
+  els.settingsTotalLimitInput.value = String(s.totalCacheMaxMb ?? 3072);
   if (typeof s.segmentCacheMaxMb === 'number') {
     els.settingsCacheLimitInput.value = String(s.segmentCacheMaxMb);
   }
@@ -884,39 +886,15 @@ function renderCacheStats(stats) {
     els.cacheTotalLabel.textContent = '—';
     return;
   }
-  els.cacheTotalLabel.textContent = `Всего: ${formatBytes(stats.totalBytes || 0)}`;
-  const rows = [
-    {
-      scope: 'segments',
-      title: 'Сегменты Twitch',
-      meta: `${stats.segments?.files ?? 0} файлов · ${formatBytes(stats.segments?.bytes || 0)}${
-        stats.segments?.maxBytes ? ` / ${formatBytes(stats.segments.maxBytes)}` : ''
-      }`,
-      bytes: stats.segments?.bytes || 0,
-      files: stats.segments?.files || 0,
-    },
-    {
-      scope: 'previews',
-      title: 'Превью MP4',
-      meta: `${stats.previews?.files ?? 0} файлов · ${formatBytes(stats.previews?.bytes || 0)}`,
-      bytes: stats.previews?.bytes || 0,
-      files: stats.previews?.files || 0,
-    },
-    {
-      scope: 'thumbs',
-      title: 'Миниатюры',
-      meta: `${stats.thumbs?.files ?? 0} файлов · ${formatBytes(stats.thumbs?.bytes || 0)}`,
-      bytes: stats.thumbs?.bytes || 0,
-      files: stats.thumbs?.files || 0,
-    },
-    {
-      scope: 'api',
-      title: 'Кэш Deadlock API',
-      meta: `${stats.api?.files ?? 0} файлов · ${formatBytes(stats.api?.bytes || 0)}`,
-      bytes: stats.api?.bytes || 0,
-      files: stats.api?.files || 0,
-    },
-  ];
+  els.cacheTotalLabel.textContent = formatBytes(stats.totalBytes) + ' / ' + formatBytes(stats.maxBytes);
+  const rows = Object.entries({
+    segments: 'Сегменты Twitch', clips: 'Клипы Twitch', previews: 'Превью MP4',
+    thumbs: 'Миниатюры', api: 'Deadlock API', visual: 'Синхронизация', temporary: 'Временные файлы',
+  }).map(([scope, title]) => {
+    const { files = 0, bytes = 0, maxBytes } = stats[scope] || {};
+    const limit = maxBytes ? ' / ' + formatBytes(maxBytes) : '';
+    return { scope, title, files, meta: files + ' файлов · ' + formatBytes(bytes) + limit };
+  });
   els.cacheStatsRows.innerHTML = rows
     .map(
       (r) => `
@@ -962,16 +940,17 @@ async function loadCacheStatsData() {
 }
 
 async function handleSaveCacheLimit() {
+  const total = Math.round(readNumber(els.settingsTotalLimitInput, 3072, 128, 102400));
   const mb = Math.round(readNumber(els.settingsCacheLimitInput, 1536, 128, 10240));
   els.saveCacheLimitBtn.disabled = true;
   try {
     const data = await apiFetch('/api/settings', {
       method: 'POST',
-      body: JSON.stringify({ segmentCacheMaxMb: mb }),
+      body: JSON.stringify({ segmentCacheMaxMb: mb, totalCacheMaxMb: total }),
     });
     renderSettingsUI(data);
     await loadCacheStatsData();
-    showToast(`Лимит кэша сегментов: ${mb} МБ`, 'ok');
+    showToast(`Общий лимит кэша — ${data.totalCacheMaxMb} МБ`, 'ok');
   } catch (err) {
     showToast(`Ошибка сохранения лимита: ${err.message}`, 'err');
   } finally {
@@ -1005,7 +984,7 @@ async function handleClearCacheClick(btn) {
     const clearedText = data.cleared
       ? ` (${data.cleared.files} файлов, ${formatBytes(data.cleared.bytes)})`
       : '';
-    showToast(`Кэш очищен${clearedText}`, 'ok');
+    showToast(`Удалено${clearedText}. Занятые файлы сохранены.`, 'ok');
   } catch (err) {
     showToast(`Ошибка очистки кэша: ${err.message}`, 'err');
   } finally {
@@ -3666,6 +3645,7 @@ function applyPreviewMode(clip) {
   // Loading the new resource also aborts the previous media request.
   video.src = targetUrl;
   video.load();
+  if (!isExported) keepOpenClip();
 }
 
 function updatePreviewTrimReadout(clip, forceCur = null, forceDur = null) {
@@ -4756,10 +4736,23 @@ function syncSegmentedUI(container, activeVal) {
 }
 
 // Init
+function keepOpenClip() {
+  const current = !els.previewModal.hidden && state.preview.mode === 'source'
+    ? getClipById(state.preview.clipId) : null;
+  if ((!isClipMode() && !current) || !state.videoPath) return;
+  apiFetch('/api/cache/keep-clip', {
+    method: 'POST', body: JSON.stringify({
+      videoPath: state.videoPath, startS: current?.vodStartS, endS: current?.vodEndS,
+    }),
+  }).catch(error => console.debug('Clip retention:', error.message));
+}
+
 function init() {
   loadLocalPrefs();
   loadRecentSources();
   const restored = loadSessionState();
+  keepOpenClip();
+  setInterval(keepOpenClip, 45000);
 
   if (restored) {
     els.videoPathInput.value = isClipMode()

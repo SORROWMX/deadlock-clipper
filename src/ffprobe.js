@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -17,6 +18,15 @@ export const THUMBS_DIR = path.join(DATA_DIR, 'thumbs');
 export const PREVIEWS_DIR = path.join(DATA_DIR, 'previews');
 export const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
 export const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+export const cacheActivity = new EventEmitter();
+
+// Only cache files whose mtime is not part of a source fingerprint.
+export function touchCacheFile(file) {
+  const now = new Date();
+  return fsp.lutimes(file, now, now).catch(error => {
+    if (error.code !== 'ENOENT') console.warn('Cache timestamp:', error.code);
+  });
+}
 export const SHARED_BIN_DIR = process.env.LOCALAPPDATA
   ? path.join(process.env.LOCALAPPDATA, 'DeadlockClipper', 'bin')
   : '';
@@ -79,6 +89,7 @@ export function throwIfAborted(signal) {
 export async function readJsonSafe(filePath, fallback = null) {
   try {
     const raw = await fsp.readFile(filePath, 'utf8');
+    if (path.dirname(filePath) === CACHE_DIR) await touchCacheFile(filePath);
     return JSON.parse(raw);
   } catch {
     return fallback;
@@ -104,10 +115,11 @@ export async function writeJsonAtomic(filePath, data, { pretty = false } = {}) {
 
 async function replaceJson(filePath, payload) {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await fsp.writeFile(tmpPath, payload, 'utf8');
     await fsp.rename(tmpPath, filePath);
+    if (filePath.startsWith(CACHE_DIR + path.sep)) cacheActivity.emit('write');
   } catch (err) {
     await fsp.unlink(tmpPath).catch(() => {});
     throw err;

@@ -63,7 +63,7 @@ try {
     $pkgData = Join-Path $pkgDir "data"
     New-Item -ItemType Directory -Force -Path $pkgData, (Join-Path $pkgData "cache"), (Join-Path $pkgData "thumbs"), (Join-Path $pkgData "previews") | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $pkgData "accounts.json"), "[]`n", [System.Text.UTF8Encoding]::new($false))
-    [System.IO.File]::WriteAllText((Join-Path $pkgData "settings.json"), "{`n  `"segmentCacheMaxMb`": 1536`n}`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $pkgData "settings.json"), "{`n  `"segmentCacheMaxMb`": 1536,`n  `"totalCacheMaxMb`": 3072`n}`n", [System.Text.UTF8Encoding]::new($false))
 
     # Binaries
     $pkgBin = Join-Path $pkgDir "bin"

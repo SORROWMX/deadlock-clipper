@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createTaskLimiter } from './analysis-pool.js';
 import { createPreviewQueue } from './preview-queue.js';
-import { FFMPEG_PATH, THUMBS_DIR, PREVIEWS_DIR, probeEncoders, runProcess, createAbortError, throwIfAborted, publishMedia } from './ffprobe.js';
+import { cacheActivity, touchCacheFile, CACHE_DIR, FFMPEG_PATH, THUMBS_DIR, PREVIEWS_DIR, probeEncoders, runProcess, createAbortError, throwIfAborted, publishMedia } from './ffprobe.js';
 import { ensureDataDirs } from './deadlock-api.js';
 import { getFfmpegReconnectArgs, fetchSegmentForWindow } from './twitch-vod.js';
 
@@ -48,13 +48,6 @@ export const PRESETS = [
 // Let network transfers progress while the two decoders are busy.
 const requestThumbnail = createPreviewQueue({ concurrency: 6, maxWaiting: 96 });
 const decodeThumbnail = createTaskLimiter(2);
-const MAX_PREVIEW_FILES = 30;
-const PREVIEW_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const MAX_THUMB_FILES = 400;
-const THUMB_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-const THUMB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
-let lastThumbCleanupAt = 0;
-
 export function normalizeFps(value, fallback = 60) {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return fallback;
@@ -290,6 +283,8 @@ export async function exportClip({
     throw new Error(`Не найден ffmpeg.exe: ${FFMPEG_PATH}`);
   }
   await fsp.mkdir(outputDir, { recursive: true });
+  const scratch = path.join(CACHE_DIR, 'render_tmp');
+  await fsp.mkdir(scratch, { recursive: true });
 
   const normalizedPreset = PRESETS.some((p) => p.id === preset) ? preset : 'blur_bg';
   const safeFps = normalizeFps(fps, 60);
@@ -321,7 +316,7 @@ export async function exportClip({
   ].join('_') + '.mp4';
 
   let outputPath;
-  const tmpPath = path.join(outputDir, `.${crypto.randomUUID()}.tmp.mp4`);
+  const tmpPath = path.join(scratch, `render.${process.pid}.${crypto.randomUUID()}.tmp.mp4`);
   const startedAt = Date.now();
   const tryCudaDecode = resolvedEncoder === 'h264_nvenc' && normalizedPreset !== 'original_16_9' && !effectiveIsRemote;
 
@@ -501,11 +496,11 @@ export async function generateThumbnail({
   const outPath = path.join(THUMBS_DIR, `${key}.jpg`);
   await cacheDeletes.get(outPath);
   const existing = await fsp.stat(outPath).catch(() => null);
-  if (existing && existing.isFile() && existing.size > 0) return outPath;
+  if (existing && existing.isFile() && existing.size > 0) { await touchCacheFile(outPath); return outPath; }
 
   return requestThumbnail(key, async signal => {
     const release = pinCacheFile(outPath);
-    const tmpPath = `${outPath}.${crypto.randomUUID()}.tmp.jpg`;
+    const tmpPath = `${outPath}.${process.pid}.${crypto.randomUUID()}.tmp.jpg`;
     let segSlice = null;
     try {
       // Another request may have finished between the first stat and queue admission.
@@ -567,7 +562,7 @@ export async function generateThumbnail({
 
       throwIfAborted(signal);
       await fsp.rename(tmpPath, outPath);
-      cleanupOldThumbs().catch(() => {});
+      cacheActivity.emit('write');
       return outPath;
     } catch (err) {
       await fsp.unlink(tmpPath).catch(() => {});
@@ -603,7 +598,7 @@ export function pinCacheFile(filePath) {
   };
 }
 
-async function evictCacheFile(filePath) {
+export async function evictCacheFile(filePath) {
   const key = path.resolve(filePath);
   if (cachePins.has(key) || cacheDeletes.has(key)) return false;
   const deletion = fsp.unlink(key).then(() => true, () => false);
@@ -612,36 +607,6 @@ async function evictCacheFile(filePath) {
     return await deletion;
   } finally {
     cacheDeletes.delete(key);
-  }
-}
-
-async function cleanupOldThumbs() {
-  const now = Date.now();
-  if (now - lastThumbCleanupAt < THUMB_CLEANUP_INTERVAL_MS) return;
-  lastThumbCleanupAt = now;
-  await trimCache(THUMBS_DIR, '.jpg', THUMB_MAX_AGE_MS, MAX_THUMB_FILES);
-}
-
-function cleanupOldPreviews() {
-  return trimCache(PREVIEWS_DIR, '.mp4', PREVIEW_MAX_AGE_MS, MAX_PREVIEW_FILES);
-}
-
-async function trimCache(dir, ext, maxAge, limit) {
-  const files = [];
-  const now = Date.now();
-  for (const name of await fsp.readdir(dir)) {
-    if (!name.endsWith(ext) || name.includes('.tmp.')) continue;
-    const fullPath = path.join(dir, name);
-    const stat = await fsp.stat(fullPath).catch(() => null);
-    if (!stat?.isFile()) continue;
-    if (now - stat.mtimeMs > maxAge && await evictCacheFile(fullPath)) continue;
-    files.push({ fullPath, mtimeMs: stat.mtimeMs });
-  }
-  if (files.length <= limit) return;
-  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
-  let excess = files.length - limit;
-  for (const file of files) {
-    if (await evictCacheFile(file.fullPath) && --excess === 0) break;
   }
 }
 
@@ -694,28 +659,6 @@ export async function isPreviewCached(opts, keyInfo = null) {
   } catch {
     return false;
   }
-}
-
-export async function getDirCacheStats(dirPath, exts = null) {
-  let files = 0;
-  let bytes = 0;
-  try {
-    const entries = await fsp.readdir(dirPath, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isFile() || entry.name.includes('.tmp.')) continue;
-      if (exts && !exts.includes(path.extname(entry.name).toLowerCase())) continue;
-      try {
-        const st = await fsp.stat(path.join(dirPath, entry.name));
-        files++;
-        bytes += st.size;
-      } catch {
-        // ignore
-      }
-    }
-  } catch {
-    // ignore missing dir
-  }
-  return { files, bytes };
 }
 
 export async function clearDirCache(dirPath, exts = null) {
@@ -780,10 +723,11 @@ export async function generatePreviewClip({
     if (existing?.isFile() && existing.size > 0) {
       const now = new Date();
       await fsp.utimes(outPath, now, now).catch(() => {});
+      await touchCacheFile(outPath);
       return { outputPath: outPath, durationS, cached: true };
     }
 
-    const tmpPath = `${outPath}.${crypto.randomUUID()}.tmp.mp4`;
+    const tmpPath = `${outPath}.${process.pid}.${crypto.randomUUID()}.tmp.mp4`;
     // 4s pre-roll decode guarantees a real I-frame before safeStart so zero frames are duplicated
     const leadS = Math.min(safeStart, isRemote ? 3 : 4);
     const preSeekS = safeStart - leadS;
@@ -854,7 +798,7 @@ export async function generatePreviewClip({
         throw new Error('Не удалось создать предпросмотр MP4');
       }
       await fsp.rename(tmpPath, outPath);
-      cleanupOldPreviews().catch(() => {});
+      cacheActivity.emit('write');
       return { outputPath: outPath, durationS, cached: false };
     } catch (err) {
       await fsp.unlink(tmpPath).catch(() => {});

@@ -12,8 +12,6 @@ import {
   DATA_DIR,
   FFMPEG_PATH,
   FFPROBE_PATH,
-  THUMBS_DIR,
-  PREVIEWS_DIR,
   getFfmpegVersion,
   probeEncoders,
   probeVideo,
@@ -25,8 +23,6 @@ import {
   deleteAccount,
   normalizeSteamId3,
   checkMatchCache,
-  getApiCacheStats,
-  clearApiCaches,
 } from './deadlock-api.js';
 import { analyzeVod, switchMatchPlayer } from './auto-detect.js';
 import { createMatchWaiting } from './match-waiting.js';
@@ -43,8 +39,6 @@ import {
   resolveEncoderId,
   normalizeFps,
   normalizeVolume,
-  getDirCacheStats,
-  clearDirCache,
 } from './exporter.js';
 import {
   isTwitchVodUrl,
@@ -54,10 +48,9 @@ import {
   resolveTwitchVod,
   canonicalTwitchUrl,
   warmSegmentWindow,
-  getSegmentCacheStats,
-  clearSegmentCaches,
   setSegmentDiskCacheMaxBytes,
 } from './twitch-vod.js';
+import { createCacheMaintenance, scopes } from './cache-maintenance.js';
 import { getSettings, saveSettings, getPublicSettings } from './settings.js';
 import { detectCapCutInfoAsync, pickUniqueDraftDir, createCapCutDraft, launchCapCut, refineMarkersToKillFrames } from './capcut-export.js';
 import { createPreviewQueue } from './preview-queue.js';
@@ -329,6 +322,7 @@ function sanitizeVideoPath(rawPath) {
   if (!VIDEO_EXTS.has(ext)) {
     throw new Error(`Неподдерживаемое расширение видео: ${ext || '(нет)'}`);
   }
+  cache.keepClip(resolved);
   return resolved;
 }
 
@@ -338,6 +332,7 @@ function getContentTypeForFile(filePath) {
 }
 
 async function streamFileWithRange(req, res, filePath, extraHeaders = {}) {
+  res.once('close', pinCacheFile(filePath));
   let stat;
   try {
     stat = await fsp.stat(filePath);
@@ -536,21 +531,11 @@ function defaultOutputDirForVideo(videoPath) {
   return path.join(dir, `${base}_clips`);
 }
 
-async function collectCacheStats() {
-  const [segments, previews, thumbs, api] = await Promise.all([
-    getSegmentCacheStats(),
-    getDirCacheStats(PREVIEWS_DIR, ['.mp4']),
-    getDirCacheStats(THUMBS_DIR, ['.jpg', '.jpeg']),
-    getApiCacheStats(),
-  ]);
-  return {
-    segments: { files: segments.files, bytes: segments.bytes, maxBytes: segments.maxBytes },
-    previews: { files: previews.files, bytes: previews.bytes },
-    thumbs: { files: thumbs.files, bytes: thumbs.bytes },
-    api: { files: api.files, bytes: api.bytes },
-    totalBytes: segments.bytes + previews.bytes + thumbs.bytes + api.bytes,
-  };
-}
+let cacheReaders = 0;
+const cache = createCacheMaintenance({
+  busy: () => cacheReaders > 0 || installing || waiting.busy() ||
+    [...jobs.values()].some(job => job.status === 'running'),
+});
 
 const requestPreview = createPreviewQueue();
 
@@ -727,19 +712,38 @@ async function handleApi(req, res, url) {
     try {
       saved = await saveSettings({
         segmentCacheMaxMb: body.segmentCacheMaxMb,
+        totalCacheMaxMb: body.totalCacheMaxMb,
       });
     } catch (err) {
       sendJson(res, 400, { error: err.message });
       return;
     }
-    setSegmentDiskCacheMaxBytes(saved.segmentCacheMaxMb * MB);
+    await setSegmentDiskCacheMaxBytes(saved.segmentCacheMaxMb * MB);
+    await cache.run();
     sendJson(res, 200, { ok: true, ...getPublicSettings() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/cache/keep-clip') {
+    const { videoPath, startS, endS } = await readJsonBody(req);
+    if (typeof videoPath === 'string' && videoPath) {
+      const vodId = extractTwitchVodId(videoPath);
+      if (!vodId) cache.keepClip(path.resolve(videoPath));
+      if (Number.isFinite(startS) && Number.isFinite(endS)) {
+        const key = await computePreviewCacheKey({
+          videoPath: vodId ? videoPath : sanitizeVideoPath(videoPath), startS, endS,
+          isRemote: Boolean(vodId), cacheKeyBase: vodId ? `twitch|${vodId}` : '',
+        });
+        cache.keepClip(key.outPath);
+      }
+    }
+    sendJson(res, 200, { ok: true });
     return;
   }
 
   // GET /api/cache/stats
   if (method === 'GET' && pathname === '/api/cache/stats') {
-    const stats = await collectCacheStats();
+    const stats = await cache.stats();
     sendJson(res, 200, stats);
     return;
   }
@@ -748,34 +752,15 @@ async function handleApi(req, res, url) {
   if (method === 'POST' && pathname === '/api/cache/clear') {
     const body = await readJsonBody(req);
     const scope = String(body.scope || '').trim().toLowerCase();
-    const validScopes = new Set(['all', 'segments', 'previews', 'thumbs', 'api']);
+    const validScopes = new Set(['all', ...scopes]);
     if (!validScopes.has(scope)) {
       sendJson(res, 400, { error: `Некорректный scope: ${scope || '(пусто)'}` });
       return;
     }
 
-    let files = 0;
-    let bytes = 0;
-    const addCleared = (r) => {
-      files += r?.files || 0;
-      bytes += r?.bytes || 0;
-    };
-
-    if (scope === 'all' || scope === 'segments') {
-      addCleared(await clearSegmentCaches());
-    }
-    if (scope === 'all' || scope === 'previews') {
-      addCleared(await clearDirCache(PREVIEWS_DIR, ['.mp4']));
-    }
-    if (scope === 'all' || scope === 'thumbs') {
-      addCleared(await clearDirCache(THUMBS_DIR, ['.jpg', '.jpeg']));
-    }
-    if (scope === 'all' || scope === 'api') {
-      addCleared(await clearApiCaches());
-    }
-
-    const stats = await collectCacheStats();
-    sendJson(res, 200, { ok: true, scope, cleared: { files, bytes }, stats });
+    const cleared = await cache.run(scope);
+    const stats = await cache.stats();
+    sendJson(res, 200, { ok: true, scope, cleared, stats });
     return;
   }
 
@@ -1708,6 +1693,7 @@ async function runBatchExport({
     res.once('close', disconnect);
     try {
       const dl = await downloadTwitchClip(clipUrl, { signal: reader.signal });
+      cache.keepClip(dl.filePath);
       const probed = await probeVideo(dl.filePath, { signal: reader.signal, lightweight: true });
       if (res.destroyed) return;
       const durationS = probed.durationS || dl.durationS || 30;
@@ -1862,7 +1848,10 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (url.pathname.startsWith('/api/')) {
-      await handleApi(req, res, url);
+      const reading = /^\/api\/(?:analyze|switch-player|check-match|thumb|video|preview|twitch-clip|export)(?:\/|$)/.test(url.pathname);
+      if (reading) cacheReaders++;
+      try { await handleApi(req, res, url); }
+      finally { if (reading) cacheReaders--; }
     } else {
       const launching = startup && ['/', '/index.html'].includes(url.pathname);
       await serveStatic(req, res, launching ? '/startup.html' : url.pathname);
@@ -1892,6 +1881,7 @@ server.listen(PORT, '127.0.0.1', async () => {
     await updateOnLaunch();
     if (installing) return;
   }
+  cache.start();
   const ver = await getFfmpegVersion();
   const enc = await probeEncoders();
   console.log(`[deadlock-clipper] http://localhost:${PORT}`);
@@ -1900,6 +1890,7 @@ server.listen(PORT, '127.0.0.1', async () => {
 });
 
 function shutdown() {
+  cache.stop();
   waiting.stop();
   for (const job of jobs.values()) {
     if (job.status === 'running') {

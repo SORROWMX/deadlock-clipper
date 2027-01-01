@@ -915,13 +915,19 @@
             <button type="button" class="btn btn-primary btn-sm" id="installUpdate" hidden>Обновить и перезапустить</button>
           </div>
         </section>
-        <!-- Section 1: Twitch segment disk cache limit -->
+        <!-- Disk cache budgets -->
         <section class="settings-section">
           <div class="settings-section-head">
-            <h3 class="settings-section-title">Дисковый кэш сегментов Twitch</h3>
-            <span class="settings-section-sub mono">128–10240 МБ</span>
+            <h3 class="settings-section-title">Лимиты кэша на диске</h3>
+            <button type="button" class="btn btn-secondary btn-sm" id="saveCacheLimitBtn">Сохранить</button>
           </div>
           <div class="settings-limit-row">
+            <label for="settingsTotalLimitInput">Весь кэш</label>
+            <input id="settingsTotalLimitInput" type="number" class="input input-mono input-cache-limit" min="128" max="102400" value="3072" />
+            <span class="settings-unit">МБ</span>
+          </div>
+          <div class="settings-limit-row">
+            <label for="settingsCacheLimitInput">Из него на сегменты Twitch</label>
             <input
               type="number"
               id="settingsCacheLimitInput"
@@ -932,9 +938,9 @@
               value="1536"
             />
             <span class="settings-unit">МБ</span>
-            <button type="button" class="btn btn-secondary" id="saveCacheLimitBtn">Сохранить</button>
           </div>
-          <p class="field-hint">Ускоряет повторное превью и экспорт</p>
+          <p class="field-hint">Сначала удаляются файлы, которые дольше всего не использовались. Открытые клипы и занятые файлы сохраняются.</p>
+          <p class="field-hint">Превью хранятся до суток, миниатюры и клипы Twitch — до 7 дней, данные матчей и синхронизации — до 30 дней после использования.</p>
         </section>
 
         <!-- Section 2: Local cache stats & selective clear -->

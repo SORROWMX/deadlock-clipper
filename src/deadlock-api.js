@@ -1,8 +1,7 @@
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, CACHE_DIR, SEGMENTS_DIR, THUMBS_DIR, PREVIEWS_DIR, ACCOUNTS_FILE, readJsonSafe, writeJsonAtomic, throwIfAborted } from './ffprobe.js';
+import { DATA_DIR, CACHE_DIR, SEGMENTS_DIR, THUMBS_DIR, PREVIEWS_DIR, ACCOUNTS_FILE, touchCacheFile, readJsonSafe, writeJsonAtomic, throwIfAborted } from './ffprobe.js';
 import { fetchMatchSalts } from './match-salts.js';
 import { readStoredJson, serializeUpdates } from './json-store.js';
 
@@ -28,6 +27,7 @@ const HERO_RETRY_COOLDOWN_MS = 15 * 60 * 1000;
 function getMatchMemCache(id) {
   if (!matchMetadataMemCache.has(id)) return undefined;
   const val = matchMetadataMemCache.get(id);
+  void touchCacheFile(path.join(CACHE_DIR, `match_${id}.json`));
   // Refresh LRU order
   matchMetadataMemCache.delete(id);
   matchMetadataMemCache.set(id, val);
@@ -70,62 +70,12 @@ export function ensureDataDirs() {
   fs.mkdirSync(PREVIEWS_DIR, { recursive: true });
 }
 
-function isApiCacheFilename(name) {
-  return /^(history_.*\.json|match_.*\.json|visual_.*\.json|heroes\.json)$/i.test(name);
-}
-
-export async function getApiCacheStats() {
-  ensureDataDirs();
-  let files = 0;
-  let bytes = 0;
-  try {
-    const entries = await fsp.readdir(CACHE_DIR, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isFile() || !isApiCacheFilename(entry.name)) continue;
-      try {
-        const st = await fsp.stat(path.join(CACHE_DIR, entry.name));
-        files++;
-        bytes += st.size;
-      } catch {
-        // ignore unreadable
-      }
-    }
-  } catch {
-    // ignore missing dir
-  }
-  return { files, bytes };
-}
-
-export async function clearApiCaches() {
+export function clearApiMemory() {
   matchMetadataMemCache.clear();
   historyMemCache.clear();
   heroMapMemCache = null;
   heroFetchFailedAt = 0;
-
-  ensureDataDirs();
-  let files = 0;
-  let bytes = 0;
-  try {
-    const entries = await fsp.readdir(CACHE_DIR, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isFile() || !isApiCacheFilename(entry.name)) continue;
-      const fullPath = path.join(CACHE_DIR, entry.name);
-      try {
-        const st = await fsp.stat(fullPath);
-        await fsp.unlink(fullPath);
-        files++;
-        bytes += st.size;
-      } catch {
-        // ignore
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return { files, bytes };
 }
-
-// Shared readJsonSafe/writeJsonAtomic imported from ./ffprobe.js
 
 function buildApiHeaders() {
   const headers = {
@@ -479,6 +429,7 @@ export async function fetchMatchHistoryInfo(steamId3, { forceRefetch = false, ma
 
   const mem = historyMemCache.get(cleanId);
   if (mem && !forceRefetch && Date.now() - mem.fetchedAt < maxAgeMs) {
+    void touchCacheFile(path.join(CACHE_DIR, `history_${cleanId}.json`));
     return { matches: mem.matches, usedCache: true, stale: false, warning: null };
   }
 
