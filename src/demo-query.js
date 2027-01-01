@@ -13,26 +13,52 @@ const endpoint = 'https://api.deadlock-api.com/v1/matches/demo/query';
 const version = 3;
 let catalog;
 
-async function request(url, signal, options = {}) {
-  for (let attempt = 0; ; attempt++) {
-    const response = await fetch(url, { ...options, redirect:'error',
-      signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
-    if (response.ok) return response;
-    await response.body?.cancel();
-    if (attempt >= 2 || (response.status !== 429 && response.status < 500)) {
-      throw new Error('Demo HTTP ' + response.status);
+const transient = new Set([
+  'ECONNRESET','ECONNREFUSED','ECONNABORTED','ETIMEDOUT','EAI_AGAIN','ENOTFOUND',
+  'ENETUNREACH','EHOSTUNREACH','EPIPE','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_RES_CONTENT_LENGTH_MISMATCH',
+]);
+
+export async function requestDemo(url, {matchId,stage,signal,options,read = r => r.json(),sleep = wait}) {
+  const label = stage + ' (' + new URL(url).hostname + ')';
+  const limit = 3;
+  for (let attempt = 1; attempt <= limit; attempt++) {
+    const timeout = AbortSignal.timeout(30000);
+    let status, retryAfter;
+    try {
+      signal.throwIfAborted();
+      const response = await fetch(url, {...options,redirect:'error',signal:AbortSignal.any([signal,timeout])});
+      // Include body consumption: a reset after the headers must restart this file only.
+      if (response.ok) return await read(response);
+      status = response.status;
+      retryAfter = response.headers.get('retry-after');
+      await response.body?.cancel();
+      throw new Error('HTTP ' + status);
+    } catch (err) {
+      const code = err.cause?.code || err.code;
+      const timedOut = timeout.aborted || err.name === 'TimeoutError';
+      const retry = status ? status === 408 || status === 429 || status >= 500 :
+        timedOut || transient.has(code) || (!code && err instanceof TypeError &&
+          (err.message === 'fetch failed' || err.message === 'terminated'));
+      const reason = signal.aborted ? 'общий лимит времени или отмена' :
+        status ? 'HTTP ' + status : timedOut ? 'таймаут запроса' :
+        err instanceof SyntaxError ? 'некорректный JSON' : code || err.message;
+      const detail = `${label}, попытка ${attempt}/${limit}, ${reason}`;
+      if (signal.aborted || !retry || attempt === limit) throw new Error(detail,{cause:err});
+      const requested = Number.isFinite(Number(retryAfter)) ? Number(retryAfter)*1000 : Date.parse(retryAfter)-Date.now();
+      const delay = Math.max(3000 * attempt, requested || 0);
+      console.warn(`[Demo Query] Матч #${matchId} · ${detail} · повтор через ${Math.ceil(delay/1000)} с`);
+      // A server cooldown longer than the job deadline must not overflow setTimeout.
+      try {
+        await sleep(Math.min(delay, 240000),null,{signal});
+      } catch (cause) {
+        throw new Error(detail + ' · ожидание повтора прервано',{cause});
+      }
     }
-    const retry = response.headers.get('retry-after');
-    const delay = Number(retry)*1000 || Date.parse(retry)-Date.now() || 0;
-    await wait(Math.max(3000 * (attempt+1), delay), null, {signal});
   }
 }
 
-async function unpack(url, signal) {
-  if (!/^https:\/\/demo-extracts\.deadlock-api\.com\/[a-f0-9]+-\d+\.ndjson\.zst$/.test(url)) {
-    throw new Error('Unexpected demo URL');
-  }
-  const response = await request(url, signal);
+async function readCompressed(response) {
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body) {
@@ -40,7 +66,15 @@ async function unpack(url, signal) {
     if (size > 8*1024*1024) throw new Error('Demo result too large');
     chunks.push(chunk);
   }
-  const raw = await promisify(zlib.zstdDecompress)(Buffer.concat(chunks), {maxOutputLength:32*1024*1024});
+  return Buffer.concat(chunks);
+}
+
+async function unpack(url, signal, matchId, index) {
+  if (!/^https:\/\/demo-extracts\.deadlock-api\.com\/[a-f0-9]+-\d+\.ndjson\.zst$/.test(url)) {
+    throw new Error('Unexpected demo URL');
+  }
+  const compressed = await requestDemo(url,{matchId,signal,stage:'файл событий ' + (index+1),read:readCompressed});
+  const raw = await promisify(zlib.zstdDecompress)(compressed, {maxOutputLength:32*1024*1024});
   const data = raw.toString().trim();
   return data ? data.split('\n').map(line => JSON.parse(line)) : [];
 }
@@ -48,24 +82,28 @@ async function unpack(url, signal) {
 export async function downloadDemo(matchId, info) {
   if (!zlib.zstdDecompress) throw new Error('Node.js lacks zstd support');
   const signal = AbortSignal.timeout(240000);
-  let job = await (await request(endpoint, signal, {
+  let job = await requestDemo(endpoint, {matchId,signal,stage:'создание задания',options:{
     method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({match_id:Number(matchId),queries,format:'ndjson'}),
-  })).json();
+  }});
   const id = job.job_id;
   if (!/^[a-f0-9]{32}$/.test(id)) throw new Error('Invalid demo job');
   // POST returns only the id and status even when a previous extraction is ready.
-  if (job.status === 'done') job = await (await request(endpoint+'/'+id, signal)).json();
+  const status = () => requestDemo(endpoint+'/'+id,{matchId,signal,stage:'проверка задания'});
+  if (job.status === 'done') job = await status();
   while (job.status === 'queued' || job.status === 'running') {
-    await wait(4000, null, {signal});
-    job = await (await request(endpoint+'/'+id, signal)).json();
+    await wait(4000, null, {signal}).catch(cause => {
+      throw new Error('ожидание задания · истёк лимит 240 с',{cause});
+    });
+    job = await status();
   }
   if (job.status !== 'done' || job.job_id !== id || Number(job.match_id) !== Number(matchId) ||
       job.result_urls?.length !== queries.length) throw new Error('Demo unavailable');
-  catalog ??= request('https://api.deadlock-api.com/v1/assets/items', AbortSignal.timeout(45000))
-    .then(r => r.json()).then(items => items.map(({id,type,ability_type}) => ({id,type,ability_type})))
+  catalog ??= requestDemo('https://api.deadlock-api.com/v1/assets/items',
+    {matchId,stage:'справочник способностей',signal:AbortSignal.timeout(45000)})
+    .then(items => items.map(({id,type,ability_type}) => ({id,type,ability_type})))
     .catch(err => { catalog = null; throw err; });
-  const [items,sets] = await Promise.all([catalog, Promise.all(job.result_urls.map(url => unpack(url,signal)))]);
+  const [items,sets] = await Promise.all([catalog, Promise.all(job.result_urls.map((url,i) => unpack(url,signal,matchId,i)))]);
   return summarizeDemo(info,sets,items);
 }
 

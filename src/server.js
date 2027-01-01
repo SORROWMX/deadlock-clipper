@@ -752,7 +752,8 @@ async function handleApi(req, res, url) {
     try {
       sendJson(res, 200, await demoScores(body));
     } catch (err) {
-      console.warn('[Demo Query]', err.message);
+      const match = /^\d{1,15}$/.test(String(body?.matchId)) ? body.matchId : '?';
+      console.warn(`[Demo Query] Матч #${match} · ${err.message} · сохранены исходные оценки и таймкоды`);
       sendJson(res, 200, {clips:[], unavailable:true});
     }
     return;

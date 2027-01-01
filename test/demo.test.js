@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { createDemoCache, demoScores, downloadDemo } from '../src/demo-query.js';
+import { createDemoCache, demoScores, downloadDemo, requestDemo } from '../src/demo-query.js';
 import { alignDeaths, summarizeDemo, rescore } from '../src/demo-score.js';
 import { scoreClipHighlight, mergeKillsIntoClips, extractKillsForPlayer } from '../src/deadlock-api.js';
 
@@ -18,6 +18,54 @@ const events = [640,7200,11700].map(tick => ({
 }));
 const damage = events.map(e => ({...e,health_lost:600,victim_health_new:0,victim_health_max:1000,ability_id:5}));
 const items = [{id:5,ability_type:'melee'},{id:6,ability_type:'ultimate'}];
+
+const demoUrl = 'https://api.deadlock-api.com/v1/matches/demo/query?private=hidden';
+function scenario(t, replies) {
+  const delays = [], logs = [];
+  const controller = new AbortController();
+  t.mock.method(console,'warn',message => logs.push(message));
+  const fetchMock = t.mock.method(globalThis,'fetch',async () => {
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return reply;
+  });
+  const run = (extra = {}) => requestDemo(demoUrl,{matchId:164411874,stage:'проверка задания',
+    signal:controller.signal,sleep:async ms => delays.push(ms),...extra});
+  return {run,logs,delays,controller,fetchMock};
+}
+
+test('Demo retries resets before headers and during body reads with match and stage diagnostics', async t => {
+  const reset = new TypeError('fetch failed',{cause:Object.assign(new Error(),{code:'ECONNRESET'})});
+  const broken = new Response(new ReadableStream({start(c) { c.error(new TypeError('terminated')); }}));
+  const {run,delays,logs} = scenario(t,[reset,broken,Response.json({ok:true})]);
+  assert.deepEqual(await run(),{ok:true});
+  assert.deepEqual(delays,[3000,6000]);
+  assert.match(logs[0],/#164411874.*проверка задания.*api\.deadlock-api\.com.*1\/3.*ECONNRESET/);
+  assert.match(logs[1],/2\/3.*terminated/);
+  assert.ok(logs.every(line => !line.includes('private')));
+});
+
+test('Demo observes Retry-After, retries timeouts and stops at three requests', async t => {
+  const {run,delays,fetchMock} = scenario(t,[
+    new Response(null,{status:429,headers:{'retry-after':'9'}}),
+    new DOMException('timeout','TimeoutError'),new Response(null,{status:503}),
+  ]);
+  await assert.rejects(run(),/проверка задания.*3\/3.*HTTP 503/);
+  assert.deepEqual(delays,[9000,6000]);
+  assert.equal(fetchMock.mock.callCount(),3);
+});
+
+test('Demo does not retry missing data, invalid JSON, certificate errors or cancellation', async t => {
+  const tls = new TypeError('fetch failed',{cause:Object.assign(new Error(),{code:'CERT_HAS_EXPIRED'})});
+  const {run,delays,controller,fetchMock} = scenario(t,[new Response(null,{status:404}),new Response('{'),tls]);
+  await assert.rejects(run(),/HTTP 404/);
+  await assert.rejects(run(),/некорректный JSON/);
+  await assert.rejects(run(),/CERT_HAS_EXPIRED/);
+  controller.abort();
+  await assert.rejects(run(),/отмена/);
+  assert.equal(fetchMock.mock.callCount(),3);
+  assert.deepEqual(delays,[]);
+});
 
 test('same-second trades use death ticks, including reverse order and exact ties', () => {
   const match = structuredClone(info);
