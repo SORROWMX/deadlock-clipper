@@ -45,7 +45,7 @@ function launch(id, candidate, rolledBack = false) {
       clearTimeout(watchdog);
       ready = true;
       if (candidate || rolledBack) {
-        const previous = candidate ? active : null;
+        const previous = candidate ? active : (id === active ? backup : null);
         committing = commit(id, previous).then(() => {
           active = id;
           backup = previous;

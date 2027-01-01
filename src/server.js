@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import {
   ROOT,
+  INSTALL_ROOT,
   DATA_DIR,
   FFMPEG_PATH,
   FFPROBE_PATH,
@@ -30,6 +31,7 @@ import {
 import { analyzeVod, switchMatchPlayer } from './auto-detect.js';
 import { createMatchWaiting } from './match-waiting.js';
 import { VERSION, latest, newer, portable, stageUpdate } from './updates.js';
+import { cleanupUpdates } from './update-cleanup.js';
 import {
   exportClip,
   canCopyVideo,
@@ -131,6 +133,7 @@ const MIME_TYPES = {
 
 const jobs = new Map();
 let installing = false;
+let cleanup;
 let startup = portable && process.env.CLIPPER_ROLLBACK !== '1' &&
   process.env.CLIPPER_AUTO_UPDATE !== '0' ? 'checking' : null;
 let startupFailed = false;
@@ -613,6 +616,7 @@ async function installRelease(version, res) {
   installing = true;
   waiting.stop();
   try {
+    await cleanup;
     const id = await stageUpdate(version, { automatic: !res });
     await new Promise((resolve, reject) => {
       process.send({ type: 'activate', id }, error => error ? reject(error) : resolve());
@@ -1878,7 +1882,13 @@ server.listen(PORT, '127.0.0.1', async () => {
   waitingStarted.catch(error => console.error('Cannot restore match queue:', error.message));
   if (process.send && process.env.CLIPPER_INSTALL_ROOT) {
     await waitingStarted.catch(() => {});
-    process.send({ type: 'ready' });
+    const ready = () => process.send({ type: 'ready' });
+    if (portable) {
+      cleanup = cleanupUpdates(INSTALL_ROOT, ROOT, {
+        ready, rollback: process.env.CLIPPER_ROLLBACK === '1',
+      }).catch(error =>
+        console.warn('[update] Cleanup skipped:', error.message));
+    } else ready();
     await updateOnLaunch();
     if (installing) return;
   }
