@@ -7,9 +7,10 @@ import { fetchMatchMetadata, getMatchInfo } from './deadlock-api.js';
 import { queries } from './demo-queries.js';
 import { createTaskLimiter } from './analysis-pool.js';
 import { summarizeDemo, rescore } from './demo-score.js';
+import { checkDemoSync } from './demo-sync.js';
 
 const endpoint = 'https://api.deadlock-api.com/v1/matches/demo/query';
-const version = 2;
+const version = 3;
 let catalog;
 
 async function request(url, signal, options = {}) {
@@ -68,15 +69,20 @@ export async function downloadDemo(matchId, info) {
   return summarizeDemo(info,sets,items);
 }
 
+export async function cachedDemoFacts(id, dir = CACHE_DIR) {
+  if (!/^[1-9]\d{0,14}$/.test(String(id))) return null;
+  const saved = await readJsonSafe(path.join(dir,'demo_'+id+'.json'));
+  return saved?.version === version && saved.matchId === String(id) && saved.facts &&
+    Object.keys(saved.facts).length ? saved.facts : null;
+}
+
 export function createDemoCache(dir = CACHE_DIR, download = downloadDemo) {
   const running = new Map();
   const limit = createTaskLimiter(2);
   async function load(id, info) {
     const file = path.join(dir,'demo_'+id+'.json');
-    const saved = await readJsonSafe(file);
-    if (saved?.version === version && saved.matchId === id && saved.facts && Object.keys(saved.facts).length) {
-      return {facts:saved.facts, cached:true};
-    }
+    const saved = await cachedDemoFacts(id,dir);
+    if (saved) return {facts:saved,cached:true};
     const facts = await limit(() => download(id,info));
     if (Object.keys(facts).length) {
       await writeJsonAtomic(file,{version,matchId:id,facts}).catch(e => console.warn('[demo cache]',e.code));
@@ -92,7 +98,7 @@ export function createDemoCache(dir = CACHE_DIR, download = downloadDemo) {
 }
 
 const lookup = createDemoCache();
-export async function demoScores({matchId,accountId,groups}) {
+export async function demoScores({matchId,accountId,groups,offsetTable,clockReadings}) {
   if (![matchId,accountId].every(n => /^[1-9]\d{0,14}$/.test(String(n))) ||
       !Array.isArray(groups) || !groups.length || groups.length > 500 ||
       groups.some(g => typeof g?.id !== 'string' || !Array.isArray(g.victims) || !g.victims.length ||
@@ -101,5 +107,6 @@ export async function demoScores({matchId,accountId,groups}) {
   const info = getMatchInfo(metadata);
   if (!info.players.some(p => String(p.account_id) === String(accountId))) throw new Error('Unknown player');
   const {facts,cached} = await lookup(matchId,info);
-  return {cached,clips:rescore(metadata,accountId,groups,facts)};
+  const sync = checkDemoSync(facts,offsetTable,clockReadings);
+  return {cached,clips:rescore(metadata,accountId,groups,facts),sync};
 }

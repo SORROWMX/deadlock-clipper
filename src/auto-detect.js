@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import { visualCache, markSampleFailed } from './visual-cache.js';
+import { cachedDemoFacts } from './demo-query.js';
+import { checkDemoSync, markerShift } from './demo-sync.js';
 import { HUD_FRAME_BYTES, hudCropFilter, scoreWideKillHud, wideHudOnsets } from './hud-score.js';
 import { FFMPEG_PATH, probeVideo, createAbortError, throwIfAborted } from './ffprobe.js';
 import { runAnalysisFfmpeg, runAnalysisMatches } from './analysis-pool.js';
@@ -1483,7 +1485,7 @@ export async function analyzeVod({
     const fromBatch = metadata.metadataSource === 'clickhouse';
     const timing = await cachedVisual(
       'timing:' + mId + ':' + detectedSteamId3,
-      [fromBatch ? 'batch-clock-v3' : 'game-clock-v2', startTimeUtcS, info.duration_s, kills, player.death_details, info.match_pauses],
+      [fromBatch ? 'batch-clock-v3' : 'game-clock-v3', startTimeUtcS, info.duration_s, kills, player.death_details, info.match_pauses],
       result => result?.calibration?.calibrated &&
         (result.calibration.clockSamples >= 2 || result.calibration.onsetCalibrated) &&
         Number.isFinite(result.calibration.offsetS) &&
@@ -1602,10 +1604,23 @@ export async function analyzeVod({
             if (hits.length === 1) kill.resolvedOffsetS = Math.round((hits[0] - kill.gameTimeS) * 10) / 10;
           }
         }
-        return { calibration, offsetTable, killsWithOffsets };
+        return { calibration, offsetTable, killsWithOffsets, clockReadings:samples };
       }
     );
-    const { calibration, offsetTable, killsWithOffsets } = timing;
+    const { calibration, clockReadings } = timing;
+    let { offsetTable, killsWithOffsets } = timing;
+    // Keep visual measurements independent of Demo Query. New demo facts can
+    // refine an old measurement without another Twitch download or FFmpeg run.
+    const facts = !fromBatch && await cachedDemoFacts(mId);
+    const demoSync = facts ? checkDemoSync(facts,offsetTable,clockReadings) : null;
+    if (demoSync?.corrections.length) {
+      const shifted = killsWithOffsets.map(k => ({...k, resolvedOffsetS:k.resolvedOffsetS +
+        markerShift(offsetTable,demoSync.table,k.gameTimeS)}));
+      if (shifted.every(k => k.gameTimeS+k.resolvedOffsetS >= 0 && k.gameTimeS+k.resolvedOffsetS < video.durationS)) {
+        killsWithOffsets = shifted;
+        offsetTable = demoSync.table;
+      } else demoSync.corrections = [];
+    }
     if (fromBatch && killsWithOffsets.length < kills.length) {
       matchWarnings[i] = `Матч #${mId} из ClickHouse. По видео удалось привязать ${killsWithOffsets.length} из ${kills.length} убийств.`;
     }
@@ -1635,7 +1650,9 @@ export async function analyzeVod({
       saltStatus: metadata.saltStatus ?? null,
       heroId: player.hero_id ?? null,
       heroName: getHeroName(player.hero_id, heroMap),
-      offsetS: calibration.offsetS,
+      offsetS: offsetTable[0]?.offsetS ?? calibration.offsetS,
+      clockReadings,
+      demoCorrections: demoSync?.corrections,
       offsetTable,
       offsetCalibrated: isMatchOffsetCalibrated(calibration, offsetTable, pauseSource),
       onsetCalibrated: Boolean(calibration.onsetCalibrated),

@@ -80,6 +80,7 @@ export function summarizeDemo(info, [events, damage, heavy, interrupts, health],
     const interrupted = interrupts.some(h => h.entindex_victim === v && h.entindex_interrupter === a &&
       h.tick <= tick && h.tick >= tick-3*TICKS && catalog.get(h.ability_id_interrupted)?.ability_type === 'ultimate');
     facts[key(time,victim)] = {
+      time, elapsedS: tick / TICKS,
       diedEarlierThisSecond: deathTicks.get(key(time,attacker)) < tick,
       attacker, method, interrupted, lowHp: hp?.hp > 0 && hp.hp < hp.max_hp * 0.1,
       share: total > 0 && total >= lethal[0].victim_health_max/2 ? own/total : null,

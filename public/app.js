@@ -1,4 +1,5 @@
 // Deadlock Clipper — Offline Vanilla ES Module Frontend
+import { planDemoTiming } from './demo-timing.js';
 
 const PRESETS = {
   center_zoom: { label: '9:16 Центр (фулл)', short: '9:16 Центр', portrait: true },
@@ -1506,7 +1507,10 @@ function bindJobLifecycle(jobId, kind, { renderKeys, onReset, onProgress, onDone
     state.activeJobId = null;
     state.isCancelling = false;
     if (kind === 'analyze') state.isAnalyzing = false;
-    else state.isExporting = false;
+    else {
+      state.isExporting = false;
+      queueMicrotask(applyPendingDemoTiming);
+    }
     if (onReset) onReset();
   };
 
@@ -1935,14 +1939,7 @@ function queueDemoScores() {
   }
   status.hidden = !jobs.length;
   if (!jobs.length) return;
-  const finished = jobs.filter(j => j.phase === 'done');
-  const updated = jobs.flatMap(j => j.clips).reduce((n,c) => n + (c.demoKills || 0), 0);
-  const total = jobs.flatMap(j => j.clips).reduce((n,c) => n + c.victims.length, 0);
-  status.textContent = finished.length < jobs.length
-    ? 'Демо ' + finished.length + '/' + jobs.length
-    : updated ? 'Демо · ' + updated + '/' + total + ' киллов' : 'Базовые оценки';
-  status.title = 'Demo Query · для неподтверждённых убийств сохранены базовые оценки.\n' +
-    jobs.map(j => '#' + j.match.matchId + ' · ' + (j.note || 'в обработке')).join('\n');
+  renderDemoStatus(jobs);
   for (const job of jobs) {
     if (activeDemos >= 2) break;
     if (job.phase !== 'queued') continue;
@@ -1959,15 +1956,75 @@ function queueDemoScores() {
   }
 }
 
+function renderDemoStatus(jobs) {
+  const status = $('demoStatus');
+  const finished = jobs.filter(j => j.phase === 'done');
+  const updated = jobs.flatMap(j => j.clips).reduce((n,c) => n + (c.demoKills || 0), 0);
+  const total = jobs.flatMap(j => j.clips).reduce((n,c) => n + c.victims.length, 0);
+  status.textContent = finished.length < jobs.length
+    ? 'Демо ' + finished.length + '/' + jobs.length
+    : updated ? 'Демо · ' + updated + '/' + total + ' киллов' : 'Базовые оценки';
+  status.title = 'Demo Query · для неподтверждённых убийств сохранены базовые оценки.\n' +
+    jobs.map(j => '#' + j.match.matchId + ' · ' + (j.note || 'в обработке')).join('\n');
+}
+
+function demoTimingNote(corrections) {
+  return 'синхронизация уточнена · ' + corrections.map(c =>
+    formatClock(c.fromGameTimeS) + ' (' + (c.deltaS > 0 ? '+' : '') + c.deltaS + ' с)').join(', ');
+}
+
+function applyPendingDemoTiming() {
+  if (state.isExporting) return;
+  let processed = false;
+  for (const match of state.matches) {
+    const job = demoJobs.get(match);
+    if (!job?.pending || job.clips.some(c => c.id === state.preview.clipId)) continue;
+    const sync = job.pending;
+    processed = true;
+    job.pending = null;
+    const changes = planDemoTiming(job.clips,match.offsetTable,sync.table,state.videoDurationS || Infinity);
+    if (!changes) {
+      job.note = 'таймкоды сохранены, коррекция при повторном анализе';
+      continue;
+    }
+    for (const {clip,patch} of changes) {
+      const oldKey = getPreviewKey(clip);
+      state.preview.activePrefetch.get(oldKey)?.abort();
+      state.preview.readyKeys.delete(oldKey);
+      state.preview.snappedMarkersCache.delete(getClipMarkersKey(clip));
+      Object.assign(clip,patch,{thumbUrl:buildThumbUrl(state.videoPath,patch.vodEventS)});
+      refreshClipCard(clip.id);
+    }
+    match.offsetTable = sync.table;
+    match.offsetS = sync.table[0].offsetS;
+    match.demoCorrections = sync.corrections;
+    job.note = demoTimingNote(sync.corrections);
+    const visible = getVisibleClips();
+    renderClipsGrid(visible,true);
+    updateExportBar(visible);
+    saveSessionState();
+  }
+  if (processed) renderDemoStatus(state.matches.map(m => demoJobs.get(m)).filter(Boolean));
+}
+
 async function loadDemoScores(job) {
   const {match, clips, accountId} = job;
   const groups = clips.map(c => ({id:c.id, victims:c.victims.map(({gameTimeS,accountId}) => ({gameTimeS,accountId}))}));
   const data = await apiFetch('/api/demo', {
     method:'POST', headers:{'Content-Type':'application/json','X-Clipper-Demo':'score'},
-    body:JSON.stringify({matchId:match.matchId, accountId, groups}),
+    body:JSON.stringify({matchId:match.matchId, accountId, groups,
+      offsetTable:match.offsetTable, clockReadings:match.clockReadings}),
   });
   if (!state.matches.includes(match)) return;
   job.note = data.clips.length ? (data.cached ? 'из кэша' : 'готово') : 'нет подтверждения';
+  if (match.demoCorrections?.length) job.note += ' · ' + demoTimingNote(match.demoCorrections);
+  else if (data.sync?.anchored) job.note += ' · сверено участков ' + data.sync.checked;
+  else if (data.sync) job.note += ' · недостаточно показаний таймера';
+  if (!match.demoCorrections?.length && data.sync?.corrections.length) {
+    job.pending = data.sync;
+    job.note = 'коррекция после закрытия предпросмотра или окончания экспорта';
+    applyPendingDemoTiming();
+  }
   const changed = new Set();
   for (const {id,score,tags,scoreReasons,demoKills} of data.clips) {
     const clip = getClipById(id);
@@ -2689,7 +2746,10 @@ function trimClip(clipId, field, delta) {
     const next = Math.max(clip.vodStartS + 1, Math.min(maxEnd, clip.vodEndS + delta));
     clip.vodEndS = round1(next);
   }
-  if (oldKey !== getPreviewKey(clip)) clip.exported = null;
+  if (oldKey !== getPreviewKey(clip)) {
+    clip.exported = null;
+    clip.manuallyTrimmed = true;
+  }
   state.preview.activePrefetch.get(oldKey)?.abort();
   state.preview.readyKeys.delete(oldKey);
 
@@ -2747,6 +2807,7 @@ function recalcAllTimings({ silent = false } = {}) {
     const rawEnd = anchor + span + state.postPadS;
     const nextEnd = state.videoDurationS > 0 ? Math.min(state.videoDurationS, rawEnd) : rawEnd;
     c.vodStartS = round1(nextStart);
+    c.manuallyTrimmed = false;
     c.vodEndS = round1(Math.max(nextStart + 1, nextEnd));
     if (previousKey !== getPreviewKey(c)) c.exported = null;
   }
@@ -2822,6 +2883,7 @@ async function launchExportJob({ endpoint, buildPayload, startMessage, errorToas
   } catch (err) {
     state.activeRenderClipIds.clear();
     state.isExporting = false;
+    applyPendingDemoTiming();
     showProgress({
       stage: 'error',
       percent: 100,
@@ -3256,6 +3318,8 @@ async function handleSwitchPlayer(accountId) {
     const idx = state.matches.findIndex((m) => String(m.matchId) === String(match.matchId));
     if (idx >= 0) state.matches[idx] = {
       ...updatedMatch,
+      clockReadings: match.clockReadings,
+      demoCorrections: match.demoCorrections,
       metadataSource: match.metadataSource ?? updatedMatch.metadataSource,
       saltStatus: updatedMatch.saltStatus ?? match.saltStatus,
       clips: [],
@@ -3811,6 +3875,7 @@ function closeModal(id) {
     els.previewLoadingOverlay.hidden = true;
     els.previewErrorOverlay.hidden = true;
     state.preview.clipId = null;
+    queueMicrotask(applyPendingDemoTiming);
   }
   if (state.activeModalId === id) {
     const nextTop = getTopVisibleModal();
