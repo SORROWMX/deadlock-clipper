@@ -15,7 +15,7 @@ function digest(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-export function visualCache(video, { refresh, signal, onHit, cacheDir = CACHE_DIR }) {
+export function visualCache(video, { refresh, refreshDetection, signal, onHit, cacheDir = CACHE_DIR }) {
   const source = video.vodId || video.path;
   const version = [5, video.sizeBytes, video.mtimeMs, video.durationS, video.vodStartUtcS,
     video.width, video.height, video.fps, process.env.DEADLOCK_PAUSE_SEARCH_SECONDS];
@@ -23,7 +23,8 @@ export function visualCache(video, { refresh, signal, onHit, cacheDir = CACHE_DI
     throwIfAborted(signal);
     const file = path.join(cacheDir, 'visual_' + digest([source, kind]) + '.json');
     const fingerprint = digest([version, dependencies]);
-    if (!refresh) {
+    const detection = kind === 'ocr' || kind.startsWith('player:');
+    if (!refresh && !(refreshDetection && detection)) {
       const cached = await readJsonSafe(file);
       throwIfAborted(signal);
       if (cached?.fingerprint === fingerprint && valid(cached.value)) {

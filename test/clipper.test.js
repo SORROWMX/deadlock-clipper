@@ -96,6 +96,27 @@ test('shared preview is cancelled only after the last viewer leaves', async () =
   assert.equal(await request('same', async () => 42, { signal: new AbortController().signal }), 42);
 });
 
+test('playback promotes an in-flight prefetch without cancelling or duplicating it', async () => {
+  const request = createPreviewQueue();
+  const background = new AbortController();
+  const viewer = new AbortController();
+  let finish, active, promoted;
+  const task = (signal, promoteSignal) => new Promise(resolve => {
+    active = signal;
+    promoted = promoteSignal;
+    finish = resolve;
+  });
+  const preload = request('clip', task, { signal: background.signal, background: true });
+  assert.equal(promoted.aborted, false);
+  const play = request('clip', () => assert.fail('duplicate decode'), { signal: viewer.signal });
+  assert.equal(promoted.aborted, true);
+  background.abort();
+  await assert.rejects(preload);
+  assert.equal(active.aborted, false);
+  finish('ready');
+  assert.equal(await play, 'ready');
+});
+
 test('raw stdout rejects a failed process even with partial data', async () => {
   await assert.rejects(runRawStdout(process.execPath, ['-e', 'process.stdout.write("abc"); process.exitCode = 1']), { code: 1 });
 });

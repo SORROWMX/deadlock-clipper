@@ -29,7 +29,7 @@ import {
 } from './twitch-vod.js';
 import { scanMatchIdsInVod } from './hud-ocr.js';
 import { createMatchLoader } from './match-loader.js';
-import { measureGameClock, locateClockEvent, bracketClockEvent } from './game-clock.js';
+import { createClockReader, measureGameClock, locateClockEvent, bracketClockEvent } from './game-clock.js';
 
 // Bound fallback decoding work only. This value never shifts a clip.
 const MAX_BADGE_SEARCH_S = 180;
@@ -509,11 +509,11 @@ export async function calibrateMatchOffset(
   if (!result.onsetCalibrated && result.calibrated) {
     // At search boundaries a fine probe may start before its coarse window.
     const shift = result.offsetS - estimatedOffsetS;
-    for (const w of windows) {
+    await runWithConcurrency(windows, 2, async w => {
       const start = Math.max(0, w.expectedVodS + shift - 1.5);
-      if (!w.dense.length || w.dense[0].t <= start + 0.01) continue;
+      if (!w.dense.length || w.dense[0].t <= start + 0.01) return;
       w.fine = await sampleCenterBadgeScores(videoPath, start, 5.5, 10, opts);
-    }
+    });
     if (windows.some(w => w.fine)) return fit(windows);
   }
   return result;
@@ -675,7 +675,7 @@ export async function detectPlayerByKillBadge(
   videoPath,
   metadata,
   vodStartUtcS,
-  { vodDurationS = Infinity, heroMap = null, isRemote = false, vodId = null, signal = null, onProgress, badgeCache = new Map() } = {}
+  { vodDurationS = Infinity, heroMap = null, isRemote = false, vodId = null, signal = null, onProgress, badgeCache = new Map(), readClockSample } = {}
 ) {
   throwIfAborted(signal);
   const info = getMatchInfo(metadata);
@@ -686,7 +686,7 @@ export async function detectPlayerByKillBadge(
 
   const pauses = matchPauseTable(info.match_pauses);
   const clock = await measureGameClock(videoPath, info, vodStartUtcS, pauses,
-    { isRemote, vodId, vodDurationS, signal });
+    { isRemote, vodId, vodDurationS, signal, readClockSample });
   const estimatedOffsetS = clock?.base ?? (startTimeUtcS - vodStartUtcS);
   const pauseOffsets = clock?.table ?? pauses;
   const elapsedEvent = event => ({
@@ -1002,6 +1002,7 @@ export async function analyzeVod({
   prePadS = 6,
   postPadS = 3,
   forceAutoDetect = false,
+  forceRecalibrate = false,
   forceRefetch = false,
   allowSteam = false,
   useHudOcr = true,
@@ -1019,24 +1020,34 @@ export async function analyzeVod({
   emit({ stage: 'probe', percent: 5, message: isTwitch
     ? 'Получение метаданных и HLS-потока Twitch VOD...'
     : 'Чтение метаданных видео и timed_id3...' });
-  const [video, heroMap] = await Promise.all([
-    isTwitch ? resolveTwitchVod(videoPath, { signal }) : probeVideo(videoPath, { signal }),
-    getHeroMap({ signal }),
-  ]);
+  const cleanSteamId3 = steamId3 && String(steamId3).trim()
+    ? normalizeSteamId3(steamId3)
+    : '';
+  const cleanMatchId = String(matchId ?? '').replace(/\D+/g, '');
+  // Observe failures immediately even if the VOD probe fails first. Only the
+  // consumer decides whether a failed history lookup requires OCR fallback.
+  const observe = promise => {
+    const settled = promise.then(value => ({ value }), error => ({ error }));
+    return async () => {
+      const result = await settled;
+      if ('error' in result) throw result.error;
+      return result.value;
+    };
+  };
+  const heroes = observe(getHeroMap({ signal }));
+  const earlyHistory = isTwitch && cleanSteamId3 && !cleanMatchId && !forceAutoDetect && !forceRefetch
+    ? observe(fetchMatchHistoryInfo(cleanSteamId3, { signal })) : null;
+  const video = await (isTwitch ? resolveTwitchVod(videoPath, { signal }) : probeVideo(videoPath, { signal }));
   const ffmpegInputPath = isTwitch ? video.hlsUrl : video.path;
   const displayVideoPath = isTwitch ? video.canonicalUrl : video.path;
   const sourceType = isTwitch ? 'twitch' : 'local';
   const twitchMeta = isTwitch ? video.twitchMeta : null;
   const badgeCache = new Map();
+  const readClockSample = createClockReader(ffmpegInputPath);
   throwIfAborted(signal);
 
   const vodStartUtcS = video.vodStartUtcS;
   const vodStartUtc = vodStartUtcS != null ? video.creationTimeIso : null;
-
-  const cleanSteamId3 = steamId3 && String(steamId3).trim()
-    ? normalizeSteamId3(steamId3)
-    : '';
-  const cleanMatchId = String(matchId ?? '').replace(/\D+/g, '').trim();
 
   let detectedSteamId3 = '';
   let detectedName = '';
@@ -1052,7 +1063,8 @@ export async function analyzeVod({
   let manualHistoryFailed = false;
   let ocrMatchIds = [];
   const cachedVisual = visualCache(video, {
-    refresh: forceAutoDetect || forceRefetch, signal, onHit: () => { usedCache = true; },
+    refresh: forceRecalibrate, refreshDetection: forceAutoDetect,
+    signal, onHit: () => { usedCache = true; },
   });
   const histories = new Map();
   let stopDiscovery = false;
@@ -1070,7 +1082,10 @@ export async function analyzeVod({
     throwIfAborted(signal);
     const key = String(id) + ':' + refresh;
     if (!histories.has(key)) {
-      const request = fetchMatchHistoryInfo(id, { forceRefetch: refresh, signal }).then(hist => {
+      const history = earlyHistory && id === cleanSteamId3 && !refresh
+        ? earlyHistory()
+        : fetchMatchHistoryInfo(id, { forceRefetch: refresh, signal });
+      const request = history.then(hist => {
         if (hist.usedCache) usedCache = true;
         if (hist.warning && !warnings.includes(hist.warning)) warnings.push(hist.warning);
         if (hist.rateLimited) stopDiscovery = true;
@@ -1273,13 +1288,14 @@ export async function analyzeVod({
     }
 
     if (preloadedMetadata && (!detectedSteamId3 || forceAutoDetect)) {
+      const heroMap = await heroes();
       const players = getMatchInfo(preloadedMetadata)?.players || [];
       const visual = await cachedVisual('player:' + activeMatchId,
         ['game-clock-v2', getMatchInfo(preloadedMetadata)?.start_time, getMatchInfo(preloadedMetadata)?.match_pauses,
           players.map(p => [p.account_id, p.hero_id, p.death_details])],
         value => Boolean(value?.accountId && players.some(p => String(p.account_id) === String(value.accountId))),
         () => detectPlayerByKillBadge(ffmpegInputPath, preloadedMetadata, vodStartUtcS, {
-          badgeCache,
+          badgeCache, readClockSample,
           vodDurationS: video.durationS,
           heroMap,
           isRemote: isTwitch,
@@ -1434,6 +1450,8 @@ export async function analyzeVod({
     }
 
     const info = getMatchInfo(metadata);
+    const heroMap = await heroes();
+    throwIfAborted(signal);
     const { player, kills } = extractKillsForPlayer(metadata, detectedSteamId3, heroMap);
     if (!player) return null;
     if (metadata.metadataSource === 'clickhouse') {
@@ -1454,7 +1472,7 @@ export async function analyzeVod({
         result.killsWithOffsets.every(k =>
           Number.isFinite(k?.gameTimeS) && Number.isFinite(k?.resolvedOffsetS)),
       async () => {
-        const options = { vodDurationS: video.durationS, isRemote: isTwitch, vodId: twitchVodId, signal };
+        const options = { vodDurationS: video.durationS, isRemote: isTwitch, vodId: twitchVodId, signal, readClockSample };
         // The game clock freezes during a pause, while VOD time keeps moving.
         // Fit the base offset in elapsed time, preserving original game times for the UI.
         const apiPauses = matchPauseTable(info.match_pauses);
@@ -1615,7 +1633,8 @@ export async function analyzeVod({
 
   const matchesOut = await runAnalysisMatches(matchIds, {
     signal, allowSteam, onProgress: reportMatches, retryDelay: matchRetryDelay,
-    prepare: workerSignal => prepare(matchIds, workerSignal),
+    prepare: workerSignal => prepare(matchIds.filter(id =>
+      !preloadErrors.has(id) && !(preloadedMetadata && id === (cleanMatchId || activeMatchId))), workerSignal),
   }, async (id, index, workerSignal, attempt) => {
     const match = await analyzeMatch(id, index, workerSignal, attempt);
     throwIfAborted(workerSignal);
@@ -1791,8 +1810,7 @@ async function resolveKillsWithPauseTable(videoPath, kills, offsetTable, baseOff
       .map((k) => ({ ...k, resolvedOffsetS: baseOffsetS }));
   }
 
-  const resolved = [];
-  for (const k of kills) {
+  const resolved = await runWithConcurrency(kills, 2, async k => {
     throwIfAborted(signal);
     // Check if kill falls in a pause interval (between table[i-1] and table[i])
     let chosenOff = resolveOffsetFromTable(offsetTable, baseOffsetS, k.gameTimeS);
@@ -1814,10 +1832,11 @@ async function resolveKillsWithPauseTable(videoPath, kills, offsetTable, baseOff
     }
     const vodEventS = chosenOff + k.gameTimeS;
     if (vodEventS >= 0 && (!Number.isFinite(vodDurationS) || vodDurationS <= 0 || vodEventS <= vodDurationS - 0.5)) {
-      resolved.push({ ...k, resolvedOffsetS: chosenOff });
+      return { ...k, resolvedOffsetS: chosenOff };
     }
-  }
-  return resolved;
+    return null;
+  });
+  return resolved.filter(Boolean);
 }
 
 export async function switchMatchPlayer({

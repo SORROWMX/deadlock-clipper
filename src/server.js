@@ -575,9 +575,9 @@ async function servePreview(req, res, rawTarget, startS, endS, padS, background)
         console.warn('Не удалось обновить время доступа к предпросмотру', error.code);
       });
     } else {
-      preview = await requestPreview(keyInfo.key, async signal => {
+      preview = await requestPreview(keyInfo.key, async (signal, promoteSignal) => {
         const input = vodId ? (await resolveTwitchVod(rawTarget, { signal })).hlsUrl : videoPath;
-        return generatePreviewClip({ ...opts, videoPath: input, signal });
+        return generatePreviewClip({ ...opts, videoPath: input, signal, background, promoteSignal });
       }, { background, signal: reader.signal });
     }
     if (res.destroyed) return;
@@ -831,6 +831,7 @@ async function handleApi(req, res, url) {
           postPadS: body.postPadS ?? 3,
           forceAutoDetect: Boolean(body.forceAutoDetect),
           forceRefetch: Boolean(body.forceRefetch),
+          forceRecalibrate: Boolean(body.forceRecalibrate),
           allowSteam: Boolean(body.allowSteam),
           signal: job.signal,
           onProgress: (payload) => emitJobEvent(job, 'progress', payload),

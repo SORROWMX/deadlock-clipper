@@ -20,10 +20,12 @@ const MAX_SEG_CACHE_BYTES = 200 * 1024 * 1024;
 const MB = 1024 * 1024;
 
 let segmentDiskCacheMaxBytes = (getSettings().segmentCacheMaxMb || DEFAULT_SEGMENT_CACHE_MAX_MB) * MB;
-let evictionPromise = null;
+let evictionPromise = null, evictionQueued = false;
 const DISK_RESCAN_INTERVAL_MS = 10 * 60 * 1000;
 let diskCacheBytes = -1; // -1 means uninitialized; tracked in memory to avoid O(N) stat per write
-let diskCacheFiles = 0;
+let diskIndex = new Map();
+let scanning = null;
+let scanChanges = null;
 let diskCacheScannedAt = 0;
 const pinnedSegmentPaths = new Map(); // normalized absPath -> refcount
 const pendingDeletes = new Map();
@@ -33,11 +35,16 @@ async function removeUnusedSegment(filePath) {
   if (pinnedSegmentPaths.has(key) || pendingDeletes.has(key)) return false;
   const removal = fsp.unlink(key).then(() => true, (err) => {
     if (err.code !== 'ENOENT') console.warn('Segment cleanup failed:', err.code);
+    else if (diskIndex.has(key)) updateDiskEntry(key, null);
     return false;
   });
   pendingDeletes.set(key, removal);
   try {
-    return await removal;
+    const removed = await removal;
+    if (removed && key.startsWith(SEGMENTS_DIR + path.sep) && key.endsWith('.ts')) {
+      updateDiskEntry(key, null);
+    }
+    return removed;
   } finally {
     pendingDeletes.delete(key);
   }
@@ -51,8 +58,10 @@ function pinSegmentPath(diskPath) {
     if (released) return;
     released = true;
     const next = (pinnedSegmentPaths.get(key) || 1) - 1;
-    if (next <= 0) pinnedSegmentPaths.delete(key);
-    else pinnedSegmentPaths.set(key, next);
+    if (next <= 0) {
+      pinnedSegmentPaths.delete(key);
+      if (diskCacheBytes > segmentDiskCacheMaxBytes && diskIndex.has(key)) scheduleDiskEviction();
+    } else pinnedSegmentPaths.set(key, next);
   };
 }
 
@@ -62,17 +71,19 @@ const segmentBufCache = new Map(); // segKey -> { buf, size, ts }
 const inFlight = new Map();
 
 // A caller cancels its own wait. The last departing caller stops the actual transfer.
-async function shareTransfer(key, signal, task) {
+async function shareTransfer(key, signal, task, background = false, promoteSignal) {
   throwIfAborted(signal);
   let transfer = inFlight.get(key);
   if (!transfer) {
     const controller = new AbortController();
-    transfer = { controller, readers: 0 };
-    transfer.promise = task(controller.signal).finally(() => {
+    transfer = { controller, readers: 0, background, promotions: new Set() };
+    transfer.promise = task(controller.signal, transfer).finally(() => {
       if (inFlight.get(key) === transfer) inFlight.delete(key);
     });
     inFlight.set(key, transfer);
   }
+  if (!background) transfer.background = false; // Promote a speculative request when a viewer joins.
+  if (promoteSignal) transfer.promotions.add(promoteSignal);
   transfer.readers++;
   let onAbort;
   try {
@@ -106,39 +117,56 @@ function timedRequest(signal, timeoutMs) {
   };
 }
 
-const MAX_SEGMENT_TRANSFERS = 4;
-const waitingSegments = new Set();
-let activeSegments = 0;
+// Give foreground jobs priority but allow the oldest background job every fifth turn.
+function isBackground(transfer) {
+  if (!transfer.background) return false;
+  for (const signal of transfer.promotions) if (signal.aborted) return false;
+  return true;
+}
 
-// One global FIFO for all jobs. A transfer timeout starts after admission.
-async function withSegmentSlot(signal, task) {
-  throwIfAborted(signal);
-  if (activeSegments < MAX_SEGMENT_TRANSFERS) activeSegments++;
-  else {
-    await new Promise((resolve, reject) => {
-      const admit = () => {
+function segmentQueue(limit) {
+  const waiting = new Set();
+  let active = 0, skips = 0;
+  return async (signal, transfer, task) => {
+    throwIfAborted(signal);
+    if (active < limit) active++;
+    else await new Promise((resolve, reject) => {
+      const job = { transfer, admit() {
         signal.removeEventListener('abort', cancel);
         resolve();
-      };
+      } };
       const cancel = () => {
-        waitingSegments.delete(admit);
+        waiting.delete(job);
         reject(createAbortError());
       };
       signal.addEventListener('abort', cancel, { once: true });
-      waitingSegments.add(admit);
+      waiting.add(job);
     });
-  }
-  try {
-    throwIfAborted(signal);
-    return await task();
-  } finally {
-    const next = waitingSegments.values().next().value;
-    if (next) {
-      waitingSegments.delete(next);
-      next();
-    } else activeSegments--;
-  }
+    try {
+      throwIfAborted(signal);
+      return await task();
+    } finally {
+      const first = waiting.values().next().value;
+      if (!first) { active--; skips = 0; }
+      else {
+        let next = first;
+        if (isBackground(first.transfer) && skips < 4) {
+          for (const job of waiting) {
+            if (!isBackground(job.transfer)) { next = job; break; }
+          }
+        }
+        skips = next === first ? 0 : skips + 1;
+        waiting.delete(next);
+        next.admit();
+      }
+    }
+  };
 }
+
+const withSegmentSlot = segmentQueue(4);
+const withDiskSlot = segmentQueue(2);
+// Bound downloaded buffers waiting for a slow disk.
+const withPipelineSlot = segmentQueue(6);
 
 let segmentCacheBytes = 0;
 
@@ -600,73 +628,72 @@ async function listDiskSegmentEntries() {
   return { items, totalBytes };
 }
 
+function updateDiskEntry(fullPath, size, mtimeMs = Date.now()) {
+  const item = size == null ? null : { fullPath, dirPath: path.dirname(fullPath), size, mtimeMs };
+  // Replay concurrent writes, touches and deletions over a directory snapshot.
+  scanChanges?.set(fullPath, item);
+  if (diskCacheBytes < 0) return;
+  diskCacheBytes -= diskIndex.get(fullPath)?.size || 0;
+  if (item) {
+    diskIndex.set(fullPath, item);
+    diskCacheBytes += size;
+  } else diskIndex.delete(fullPath);
+}
+
 async function ensureDiskCacheAccounting(force = false) {
-  if (!force && diskCacheBytes >= 0 && Date.now() - diskCacheScannedAt < DISK_RESCAN_INTERVAL_MS) {
-    return null;
-  }
-  const res = await listDiskSegmentEntries();
-  diskCacheBytes = res.totalBytes;
-  diskCacheFiles = res.items.length;
-  diskCacheScannedAt = Date.now();
-  return res;
+  if (scanning) return scanning;
+  if (!force && diskCacheBytes >= 0 && Date.now() - diskCacheScannedAt < DISK_RESCAN_INTERVAL_MS) return;
+  scanChanges = new Map();
+  scanning = listDiskSegmentEntries().then(({ items, totalBytes }) => {
+    diskIndex = new Map(items.map(item => [item.fullPath, item]));
+    diskCacheBytes = totalBytes;
+    diskCacheScannedAt = Date.now();
+    const changes = scanChanges;
+    scanChanges = null;
+    for (const [file, item] of changes) updateDiskEntry(file, item?.size, item?.mtimeMs);
+  }).finally(() => { scanning = null; scanChanges = null; });
+  return scanning;
 }
 
 async function evictDiskSegmentsIfNeeded(force = false) {
-  if (!force && diskCacheBytes >= 0 && diskCacheBytes <= segmentDiskCacheMaxBytes && Date.now() - diskCacheScannedAt < DISK_RESCAN_INTERVAL_MS) {
-    return;
-  }
-  const scanned = await ensureDiskCacheAccounting(true);
-  const { items, totalBytes } = scanned || await listDiskSegmentEntries();
-  if (totalBytes <= segmentDiskCacheMaxBytes) return;
-
-  items.sort((a, b) => a.mtimeMs - b.mtimeMs);
-  let remaining = totalBytes;
-  let removedFiles = 0;
-  const touchedDirs = new Set();
-
+  await ensureDiskCacheAccounting(force);
+  if (diskCacheBytes <= segmentDiskCacheMaxBytes) return;
+  const items = [...diskIndex.values()].sort((a, b) => a.mtimeMs - b.mtimeMs);
+  const dirs = new Set();
   for (const item of items) {
-    if (remaining <= segmentDiskCacheMaxBytes) break;
-    if (await removeUnusedSegment(item.fullPath)) {
-      remaining = Math.max(0, remaining - item.size);
-      removedFiles++;
-      touchedDirs.add(item.dirPath);
-    }
+    if (diskCacheBytes <= segmentDiskCacheMaxBytes) break;
+    // A read or replacement may have refreshed this entry since sorting.
+    if (diskIndex.get(item.fullPath) !== item) continue;
+    if (await removeUnusedSegment(item.fullPath)) dirs.add(item.dirPath);
   }
-
-  diskCacheBytes = remaining;
-  diskCacheFiles = Math.max(0, items.length - removedFiles);
-  diskCacheScannedAt = Date.now();
-
-  for (const dirPath of touchedDirs) {
-    try {
-      const rest = await fsp.readdir(dirPath);
-      if (rest.length === 0) {
-        await fsp.rmdir(dirPath).catch(() => {});
-      }
-    } catch {
-      // ignore
-    }
+  for (const item of diskIndex.values()) dirs.delete(item.dirPath);
+  for (const dir of dirs) {
+    // rmdir only succeeds for an empty directory.
+    await fsp.rmdir(dir).catch(() => {});
   }
 }
 
 function scheduleDiskEviction(force = false) {
-  if (evictionPromise) return;
+  if (evictionPromise) {
+    if (diskCacheBytes > segmentDiskCacheMaxBytes) evictionQueued = true;
+    return;
+  }
   if (!force && diskCacheBytes >= 0 && diskCacheBytes <= segmentDiskCacheMaxBytes && Date.now() - diskCacheScannedAt < DISK_RESCAN_INTERVAL_MS) {
     return;
   }
   evictionPromise = evictDiskSegmentsIfNeeded(force)
     .catch((err) => console.warn('Segment eviction failed:', err.code))
-    .finally(() => { evictionPromise = null; });
+    .finally(() => {
+      evictionPromise = null;
+      if (evictionQueued) { evictionQueued = false; scheduleDiskEviction(); }
+    });
 }
 
 export async function getSegmentCacheStats() {
-  const { items, totalBytes } = await listDiskSegmentEntries();
-  diskCacheBytes = totalBytes;
-  diskCacheFiles = items.length;
-  diskCacheScannedAt = Date.now();
+  await ensureDiskCacheAccounting(true);
   return {
-    files: items.length,
-    bytes: totalBytes,
+    files: diskIndex.size,
+    bytes: diskCacheBytes,
     maxBytes: segmentDiskCacheMaxBytes,
     ramFiles: segmentBufCache.size,
     ramBytes: segmentCacheBytes,
@@ -743,10 +770,7 @@ async function writeSegmentToDisk(diskPath, buf) {
     if (prevStat?.size >= 188) return;
     await fsp.writeFile(tmpPath, buf);
     await fsp.rename(tmpPath, diskPath);
-    if (diskCacheBytes >= 0) {
-      diskCacheBytes = Math.max(0, diskCacheBytes - (prevStat?.size || 0)) + buf.length;
-      if (!prevStat) diskCacheFiles++;
-    }
+    updateDiskEntry(diskPath, buf.length);
     scheduleDiskEviction();
   } catch (err) {
     console.warn('Segment cache write failed:', err.code);
@@ -757,7 +781,7 @@ async function writeSegmentToDisk(diskPath, buf) {
   }
 }
 
-async function downloadSegmentBuffer(vodId, seg, { signal = null } = {}) {
+async function downloadSegmentBuffer(vodId, seg, { signal, background, promoteSignal }) {
   throwIfAborted(signal);
   const cacheKey = `${vodId}:${seg.index}`;
 
@@ -769,11 +793,11 @@ async function downloadSegmentBuffer(vodId, seg, { signal = null } = {}) {
   }
 
   const diskPath = getSegmentDiskPath(vodId, seg.index);
-  return shareTransfer('segment:' + cacheKey, signal, shared =>
-    readOrFetchSegment(seg.url, cacheKey, diskPath, shared));
+  return shareTransfer('segment:' + cacheKey, signal, (shared, transfer) =>
+    readOrFetchSegment(seg.url, cacheKey, diskPath, shared, transfer), background, promoteSignal);
 }
 
-async function readOrFetchSegment(segUrl, cacheKey, diskPath, signal) {
+async function readOrFetchSegment(segUrl, cacheKey, diskPath, signal, transfer) {
   // L2: Persistent disk LRU. Coalesce concurrent reads, including the timestamp update.
   if (diskPath) {
     const release = pinSegmentPath(diskPath);
@@ -787,6 +811,7 @@ async function readOrFetchSegment(segUrl, cacheKey, diskPath, signal) {
           await fsp.utimes(diskPath, now, now).catch((err) => {
             if (err.code !== 'ENOENT') console.warn('Segment timestamp update failed:', err.code);
           });
+          updateDiskEntry(diskPath, buf.length, now.getTime());
           storeInRamCache(cacheKey, buf);
           return buf;
         }
@@ -798,10 +823,15 @@ async function readOrFetchSegment(segUrl, cacheKey, diskPath, signal) {
     }
   }
 
-  return withSegmentSlot(signal, () => fetchSegmentBytes(segUrl, cacheKey, diskPath, signal));
+  return withPipelineSlot(signal, transfer, async () => {
+    const buf = await withSegmentSlot(signal, transfer, () => fetchSegmentBytes(segUrl, signal));
+    await withDiskSlot(signal, transfer, () => writeSegmentToDisk(diskPath, buf));
+    storeInRamCache(cacheKey, buf);
+    return buf;
+  });
 }
 
-async function fetchSegmentBytes(url, cacheKey, diskPath, signal) {
+async function fetchSegmentBytes(url, signal) {
   const request = timedRequest(signal, 30_000);
   try {
     const res = await fetch(url, {
@@ -814,8 +844,7 @@ async function fetchSegmentBytes(url, cacheKey, diskPath, signal) {
     }
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length < 188) throw new Error('Empty Twitch segment');
-    storeInRamCache(cacheKey, buf);
-    await writeSegmentToDisk(diskPath, buf);
+
     return buf;
   } finally {
     request.dispose();
@@ -908,26 +937,93 @@ async function loadPlaylist(vodId, refreshOnAuthError, signal) {
   return data;
 }
 
+// Same playlist and ordered segment range imply identical bytes. Each reader
+// owns its own seek offset and lease, including while writev is in progress.
+const sharedSlices = new WeakMap();
+
+async function writeSlice(filePath, buffers) {
+  await fsp.mkdir(SEG_TMP_DIR, { recursive: true });
+  orphanCleanup ??= removeOrphanSlices().catch((err) => {
+    if (err.code !== 'ENOENT') console.warn('Temporary segment cleanup failed:', err.code);
+  });
+  const file = await fsp.open(filePath, 'wx');
+  try {
+    let chunks = buffers;
+    while (chunks.length) {
+      let { bytesWritten } = await file.writev(chunks);
+      if (!bytesWritten) throw new Error('Empty Twitch segment write');
+      let i = 0;
+      while (i < chunks.length && bytesWritten >= chunks[i].length) bytesWritten -= chunks[i++].length;
+      chunks = chunks.slice(i);
+      if (bytesWritten) chunks[0] = chunks[0].subarray(bytesWritten);
+    }
+  } finally {
+    await file.close();
+  }
+}
+
+async function leaseSlice(playlist, covering, buffers, start, signal) {
+  let slices = sharedSlices.get(playlist);
+  if (!slices) sharedSlices.set(playlist, slices = new Map());
+  const key = covering.map(s => s.index).join(',');
+  let slice = slices.get(key);
+  if (!slice) {
+    const name = `seg_${process.pid}_${Date.now()}_${crypto.randomBytes(8).toString('hex')}.ts`;
+    const filePath = path.join(SEG_TMP_DIR, name);
+    slice = {
+      readers: 0, filePath, release: pinSegmentPath(filePath),
+      size: buffers.reduce((sum, buf) => sum + buf.length, 0),
+      ready: writeSlice(filePath, buffers),
+    };
+    slices.set(key, slice);
+  }
+  slice.readers++;
+  let released = false;
+  const cleanup = async () => {
+    if (released) return;
+    released = true;
+    if (--slice.readers) return;
+    slices.delete(key);
+    slice.release();
+    await removeUnusedSegment(slice.filePath);
+  };
+  try {
+    await slice.ready;
+    throwIfAborted(signal);
+    return {
+      filePath: slice.filePath,
+      offsetInsideS: Math.max(0, start - covering[0].startS),
+      segmentCount: covering.length, byteSize: slice.size, zeroCopy: false, cleanup,
+    };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
 export function warmSegmentWindow(vodId, startS, durS, { signal = null } = {}) {
   return loadSegmentWindow(vodId, startS, durS, signal, true);
 }
 
-export function fetchSegmentForWindow(vodId, startS, durS, { signal = null } = {}) {
-  return loadSegmentWindow(vodId, startS, durS, signal, false);
+export function fetchSegmentForWindow(vodId, startS, durS, { signal = null, background = false, promoteSignal } = {}) {
+  return loadSegmentWindow(vodId, startS, durS, signal, false, background, promoteSignal);
 }
 
-async function loadSegmentWindow(vodIdInput, startS, durS, signal, warmOnly) {
+async function loadSegmentWindow(vodIdInput, startS, durS, signal, warmOnly, background = warmOnly, promoteSignal) {
   throwIfAborted(signal);
   const vodId = extractTwitchVodId(vodIdInput) || String(vodIdInput || '').trim();
 
+  let requestedPlaylist;
   const tryFetch = async (forceRefresh) => {
-    if (forceRefresh) {
+    // Late 403s must not invalidate a newer generation.
+    if (forceRefresh && playlistCache.get(vodId)?.data === requestedPlaylist) {
       playlistCache.delete(vodId);
       vodCache.delete(vodId);
     }
     const pl = await getTwitchSegments(vodId, { refreshOnAuthError: !forceRefresh, signal });
     throwIfAborted(signal);
     if (!pl || !pl.segments.length) return null;
+    requestedPlaylist = pl;
 
     const safeStart = Math.max(0, Number(startS) || 0);
     const safeEnd = safeStart + Math.max(0.5, Number(durS) || 1);
@@ -947,13 +1043,14 @@ async function loadSegmentWindow(vodIdInput, startS, durS, signal, warmOnly) {
           await pendingDeletes.get(path.resolve(diskPath));
           let st = await fsp.stat(diskPath).catch(() => null);
           if (!st?.isFile() || st.size < 188) {
-            buffers.push(await downloadSegmentBuffer(vodId, seg, { signal }));
+            buffers.push(await downloadSegmentBuffer(vodId, seg, { signal, background, promoteSignal }));
             st = await fsp.stat(diskPath).catch(() => null);
           }
           if (st?.isFile() && st.size >= 188) {
             const now = new Date();
             await fsp.utimes(diskPath, now, now).catch((err) => console.warn('Segment timestamp update failed:', err.code));
             throwIfAborted(signal);
+            updateDiskEntry(diskPath, st.size, now.getTime());
             handedOff = true;
             return {
               filePath: diskPath,
@@ -980,7 +1077,7 @@ async function loadSegmentWindow(vodIdInput, startS, durS, signal, warmOnly) {
         while (next < covering.length) {
           throwIfAborted(windowController.signal);
           const index = next++;
-          const bytes = await downloadSegmentBuffer(vodId, covering[index], { signal: windowController.signal });
+          const bytes = await downloadSegmentBuffer(vodId, covering[index], { signal: windowController.signal, background, promoteSignal });
           if (!warmOnly) buffers[index] = bytes;
         }
       };
@@ -995,36 +1092,7 @@ async function loadSegmentWindow(vodIdInput, startS, durS, signal, warmOnly) {
     }
     throwIfAborted(signal);
     if (warmOnly) return true;
-    const combined = buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
-    if (!combined || combined.length < 188) return null;
-
-    await fsp.mkdir(SEG_TMP_DIR, { recursive: true });
-    orphanCleanup ??= removeOrphanSlices().catch((err) => {
-      if (err.code !== 'ENOENT') console.warn('Temporary segment cleanup failed:', err.code);
-    });
-    const tmpName = `seg_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.ts`;
-    const filePath = path.join(SEG_TMP_DIR, tmpName);
-    const release = pinSegmentPath(filePath);
-    const cleanup = async () => {
-      release();
-      await removeUnusedSegment(filePath);
-    };
-    try {
-      await fsp.writeFile(filePath, combined);
-      throwIfAborted(signal);
-    } catch (err) {
-      await cleanup();
-      throw err;
-    }
-
-    return {
-      filePath,
-      offsetInsideS: Math.max(0, safeStart - covering[0].startS),
-      segmentCount: covering.length,
-      byteSize: combined.length,
-      zeroCopy: false,
-      cleanup,
-    };
+    return leaseSlice(pl, covering, buffers, safeStart, signal);
   };
 
   try {

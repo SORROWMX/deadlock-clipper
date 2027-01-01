@@ -1,6 +1,6 @@
 import { throwIfAborted } from './ffprobe.js';
 
-const BATCH_SIZE = 8;
+export const BATCH_SIZE = 8;
 const STAT_FIELDS = ['time_stamp_s', 'net_worth', 'headshot_kills', 'melee_kills', 'ability_kills'];
 
 function team(value) {

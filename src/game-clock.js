@@ -61,6 +61,22 @@ export function movingClock(times) {
   return Math.max(...offsets);
 }
 
+// One reader per analysis and input video. Cache exact timestamps only:
+// rounding would change which ten frames contribute to a vote. Callers share
+// the same job cancellation scope, including the two ClickHouse workers.
+export function createClockReader(videoPath, read = sampleClock) {
+  const cache = new Map();
+  return async (start, options) => {
+    throwIfAborted(options.signal);
+    if (!cache.has(start)) {
+      const task = Promise.resolve().then(() => read(videoPath, start, options));
+      cache.set(start, task);
+      task.then(value => { if (!value) cache.delete(start); }, () => cache.delete(start));
+    }
+    return cache.get(start);
+  };
+}
+
 export async function sampleClock(videoPath, start, { isRemote, vodId, signal }) {
   throwIfAborted(signal);
   let slice;
@@ -170,11 +186,16 @@ export async function measureGameClock(videoPath, info, vodStartUtcS, pauses, op
     const start = seg ? seg.startS + 0.25 : target;
     if (probes.every(t => Math.abs(t - start) >= 10)) probes.push(start);
   }
-  for (let i = 0; i < probes.length; i += 2) {
-    const pair = await Promise.all(probes.slice(i, i + 2).map(t => sampleClock(videoPath, t, options)));
-    samples.push(...pair.filter(s => s && s.gameTimeS <= duration));
+  // The first four probes are mandatory. Keep later pairs conditional and
+  // feed fitGameClock in probe order, independent of network/decode order.
+  const read = options.readClockSample ?? createClockReader(videoPath);
+  for (let i = 0; i < probes.length;) {
+    const batch = probes.slice(i, i + (i === 0 ? 4 : 2));
+    const readings = await Promise.all(batch.map(t => read(t, options)));
+    i += batch.length;
+    samples.push(...readings.filter(s => s && s.gameTimeS <= duration));
     const fit = fitGameClock(samples, pauses);
-    if (i >= 2 && fit && fit.count >= 3 && fit.count === fit.total) return fit;
+    if (fit && fit.count >= 3 && fit.count === fit.total) return fit;
   }
   return fitGameClock(samples, pauses);
 }
@@ -191,7 +212,8 @@ export async function locateClockEvent(videoPath, gameTimeS, anchors, options, r
     const start = Math.max(0, gameTimeS + offset + displacement);
     if (start + 5 > options.vodDurationS || visited.has(start)) continue;
     visited.add(start);
-    const sample = await read(videoPath, start, options);
+    const sample = options.readClockSample
+      ? await options.readClockSample(start, options) : await read(videoPath, start, options);
     if (!sample) continue;
     const measured = sample.vodTimeS - sample.gameTimeS;
     if (Math.abs(measured - offset) <= 2) return measured;

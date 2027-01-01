@@ -745,6 +745,8 @@ export async function clearDirCache(dirPath, exts = null) {
 
 export async function generatePreviewClip({
   videoPath,
+  background = false,
+  promoteSignal,
   cacheKeyBase = '',
   startS,
   endS,
@@ -788,7 +790,7 @@ export async function generatePreviewClip({
     let segSlice = null;
     try {
       if (isRemote && vodId) {
-        segSlice = await fetchSegmentForWindow(vodId, preSeekS, durationS + leadS + 0.5, { signal }).catch((err) => {
+        segSlice = await fetchSegmentForWindow(vodId, preSeekS, durationS + leadS + 0.5, { signal, background, promoteSignal }).catch((err) => {
           if (err?.code === 'JOB_CANCELLED' || signal?.aborted) throw createAbortError();
           return null;
         });

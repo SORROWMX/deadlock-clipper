@@ -154,6 +154,7 @@ const els = {
   matchCacheStatus: $('matchCacheStatus'),
   allowSteamToggle: $('allowSteamToggle'),
   forceRefetchToggle: $('forceRefetchToggle'),
+  forceRecalibrateToggle: $('forceRecalibrateToggle'),
   visualSearchToggle: $('visualSearchToggle'),
   apiBanner: $('apiBanner'),
   apiBannerTitle: $('apiBannerTitle'),
@@ -1007,6 +1008,7 @@ function updateAdvancedIndicator() {
     els.matchIdInput.value.trim() ||
       els.allowSteamToggle.checked ||
       els.visualSearchToggle.checked ||
+      els.forceRecalibrateToggle.checked ||
       els.forceRefetchToggle.checked,
   );
   els.advancedDot.hidden = !active;
@@ -1634,6 +1636,7 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
   if (manualSteamId) payload.steamId3 = manualSteamId;
   if (manualMatchId) payload.matchId = manualMatchId;
   if (forceRefetch) payload.forceRefetch = true;
+  if (els.forceRecalibrateToggle.checked) payload.forceRecalibrate = true;
 
   closeEventSource();
   state.isAnalyzing = true;
@@ -3686,6 +3689,7 @@ function bindEvents() {
   els.checkMatchCacheBtn.addEventListener('click', handleCheckMatchCache);
   els.allowSteamToggle.addEventListener('change', updateAdvancedIndicator);
   els.forceRefetchToggle.addEventListener('change', updateAdvancedIndicator);
+  els.forceRecalibrateToggle.addEventListener('change', updateAdvancedIndicator);
   els.visualSearchToggle.addEventListener('change', updateAdvancedIndicator);
 
   // Friendly API banner

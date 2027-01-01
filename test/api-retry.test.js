@@ -50,8 +50,73 @@ async function fixture(t, respond, batchRows = []) {
       players: [{ account_id: 123456789, player_slot: 0, death_details: [] }] } });
     return respond(id, calls.length, success);
   };
-  return { api, calls, ids, batches, salts, keys, analyze: extra => analyzeVod({ ...options, ...extra }) };
+  const { createMatchLoader } = await load('match-loader.js');
+  return { api, calls, ids, batches, salts, keys, createMatchLoader, analyze: extra => analyzeVod({ ...options, ...extra }) };
 }
+
+test('explicit Twitch account starts history before playback and hero responses arrive', async t => {
+  const { analyze } = await fixture(t, (_, n, ok) => ok());
+  const fetchMock = globalThis.fetch;
+  let release, releaseHeroes;
+  const pending = new Promise(resolve => { release = resolve; });
+  const heroResponse = new Promise(resolve => { releaseHeroes = resolve; });
+  let waited = false;
+  const timer = setTimeout(() => { waited = true; release(); releaseHeroes(); }, 2000);
+  t.after(() => clearTimeout(timer));
+  globalThis.fetch = async (input, options) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/match-history')) release();
+    if (url.hostname === 'gql.twitch.tv') await pending;
+    if (url.pathname.endsWith('/heroes')) await heroResponse;
+    if (url.pathname.endsWith('/metadata')) releaseHeroes();
+    return fetchMock(input, options);
+  };
+  const result = await analyze();
+  assert.equal(waited, false);
+  assert.equal(result.matches.length, 3);
+});
+
+test('prefetch stops at four unconsumed matches, then resumes without duplicate requests', async t => {
+  let fourth;
+  const ready = new Promise(resolve => { fourth = resolve; });
+  const { createMatchLoader, calls } = await fixture(t, (_, n, ok) => {
+    if (n === 4) fourth();
+    return ok();
+  });
+  const loader = createMatchLoader();
+  const ids = Array.from({ length: 10 }, (_, i) => 104000 + i);
+  loader.prepare(ids);
+  await ready;
+  assert.equal(calls.length, 4);
+  for (const id of ids) await loader.load(id);
+  assert.deepEqual(calls.map(([id]) => id).sort(), ids);
+});
+
+test('ClickHouse returns the first eight independently and preserves rows after a later throttle', async t => {
+  const ids = Array.from({ length: 9 }, (_, i) => 105000 + i);
+  const rows = ids.slice(0, 8).map(match_id => ({
+    match_id, start_time: 1700000000, duration_s: 70,
+    players: [{ account_id: 123456789, player_slot: 1, deaths: 0, team: 'Team0' }],
+  }));
+  const { createMatchLoader, batches } = await fixture(t, () => new Response('', { status: 404 }), rows);
+  const fetchMock = globalThis.fetch;
+  let throttled = 0;
+  globalThis.fetch = async (input, options) => {
+    if (new URL(input).searchParams.get('match_ids') === String(ids[8])) {
+      throttled++;
+      return new Response('', { status: 429, headers: { 'Retry-After': '60' } });
+    }
+    return fetchMock(input, options);
+  };
+  const loader = createMatchLoader();
+  loader.prepare(ids);
+  assert.equal((await loader.load(ids[0])).metadataSource, 'clickhouse');
+  assert.deepEqual(batches, [ids.slice(0, 8).join(',')]);
+  assert.equal(throttled, 0);
+  await assert.rejects(loader.load(ids[8]), { status: 429, retryAfterS: 60 });
+  assert.equal((await loader.load(ids[1])).metadataSource, 'clickhouse');
+  assert.equal(throttled, 1);
+});
 
 test('rechecks missing matches after other matches without repeating Steam or duplicating results', async t => {
   const { analyze, ids, calls } = await fixture(t, (_, n, ok) => n === 1 ? new Response('', { status: 404 }) : ok());

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readClock, movingClock, fitGameClock, locateClockEvent, bracketClockEvent } from '../src/game-clock.js';
+import { readClock, movingClock, fitGameClock, locateClockEvent, bracketClockEvent,
+  measureGameClock, createClockReader } from '../src/game-clock.js';
 
 test('rejects isolated minute jumps without interpolating across a pause', () => {
   const event = (gameTimeS, clockOffset) => ({ gameTimeS, clockOffset, precise: true });
@@ -34,6 +35,42 @@ test('rejects a stopped timer and ignores a single misread minute', () => {
 });
 
 const sample = (gameTimeS, vodTimeS) => ({ gameTimeS, vodTimeS });
+test('clock reads the four mandatory probes together and preserves order on a shared second pass', async () => {
+  const pending = [];
+  const readClockSample = createClockReader('one.mp4', (_, t) => new Promise(resolve => {
+    pending.push(() => resolve(sample(t - 100, t)));
+  }));
+  const scan = readings => measureGameClock('one.mp4', { duration_s: 1000, start_time: 300 },
+    200, matchPauseTable([]), { vodDurationS: 1500, readClockSample }, readings);
+  const first = [], second = [];
+  const task = scan(first);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 4);
+  pending.reverse().forEach(fn => fn());
+  assert.equal((await task).count, 4);
+  assert.deepEqual(first.map(s => s.gameTimeS), [150, 380, 650, 900]);
+  assert.equal((await scan(second)).count, 4);
+  assert.deepEqual(second, first);
+  assert.equal(pending.length, 4);
+});
+
+test('duplicate ClickHouse probes share successful exact frames only and honour cancellation', async () => {
+  let calls = 0;
+  const readClockSample = createClockReader('one.mp4', (_, t) => {
+    calls++;
+    if (calls === 1) throw Error('transient');
+    return calls === 2 ? null : sample(t - 100, t);
+  });
+  const opts = { vodDurationS: 1500, readClockSample };
+  await assert.rejects(readClockSample(298, opts), /transient/);
+  assert.equal(await readClockSample(298, opts), null);
+  const locate = t => locateClockEvent('one.mp4', t, [sample(100, 200)], opts);
+  assert.deepEqual(await Promise.all([locate(200), locate(200)]), [100, 100]);
+  assert.equal(calls, 3);
+  await locate(200.01);
+  assert.equal(calls, 4);
+  await assert.rejects(readClockSample(298, { signal: AbortSignal.abort() }), { code: 'JOB_CANCELLED' });
+});
 test('ClickHouse fallback relocates a kill after a pause and rejects unreadable clocks', async () => {
   const anchors = [sample(100, 500), sample(130, 530)];
   const opts = { vodDurationS: 1500 };

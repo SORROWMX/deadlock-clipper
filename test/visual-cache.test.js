@@ -5,6 +5,21 @@ import path from 'node:path';
 import { ROOT } from '../src/ffprobe.js';
 import { visualCache, markSampleFailed } from '../src/visual-cache.js';
 
+test('refreshing player detection preserves unchanged timing unless recalibration is requested', async t => {
+  const cacheDir = await mkdtemp(path.join(ROOT, 'test', 'visual-'));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+  let calls = 0;
+  const run = async (refreshDetection, refresh, pause = 0) => {
+    const scan = visualCache({ vodId: '42' }, { cacheDir, refreshDetection, refresh, onHit() {} });
+    const load = (kind, deps = []) => scan(kind, deps, Number.isInteger, async () => ++calls);
+    return [await load('ocr'), await load('player:7'), await load('timing:7:8', [pause])];
+  };
+  assert.deepEqual(await run(false, false), [1, 2, 3]);
+  assert.deepEqual(await run(true, false), [4, 5, 3]);
+  assert.deepEqual(await run(false, false, 5), [4, 5, 6]);
+  assert.deepEqual(await run(false, true, 5), [7, 8, 9]);
+});
+
 test('visual cache skips incomplete scans and invalidates on source or input changes', async t => {
   const cacheDir = await mkdtemp(path.join(ROOT, 'test', 'visual-'));
   t.after(() => rm(cacheDir, { recursive: true, force: true }));

@@ -20,7 +20,7 @@ export function createPreviewQueue({ concurrency = 2, maxWaiting = 8 } = {}) {
 
   async function run(job) {
     try {
-      const result = await job.task(job.abort.signal);
+      const result = await job.task(job.abort.signal, job.promote.signal);
       job.readers.forEach(reader => reader.resolve(result));
     } catch (error) {
       job.readers.forEach(reader => reader.reject(error));
@@ -42,14 +42,18 @@ export function createPreviewQueue({ concurrency = 2, maxWaiting = 8 } = {}) {
         jobs.delete(discarded.key);
         discarded.readers.forEach(reader => reader.reject(busy()));
       }
-      job = { key, task, abort: new AbortController(), readers: new Set(), viewers: 0 };
+      job = { key, task, abort: new AbortController(), promote: new AbortController(), readers: new Set(), viewers: 0 };
       jobs.set(key, job);
       waiting.push(job);
     }
     let reader;
     const result = new Promise((resolve, reject) => { reader = { resolve, reject }; });
     job.readers.add(reader);
-    if (!background) job.viewers++;
+    if (!background) {
+      job.viewers++;
+      // The download may already be queued behind other speculative reads.
+      job.promote.abort();
+    }
     const disconnect = () => {
       reader.reject(signal.reason);
       job.readers.delete(reader);
