@@ -12,14 +12,14 @@ async function fixture(t, check) {
   const dir = await mkdtemp(join(ROOT, 'test', 'clipper-wait-'));
   const file = join(dir, 'queue.json');
   let time = 1700000000000, timer, queue;
-  const restart = async () => {
+  const restart = async options => {
     queue?.stop();
     queue = createMatchWaiting({
       file, check, now: () => time,
       schedule(run, ms) { return timer = { run, ms }; },
       unschedule(handle) { if (timer === handle) timer = null; },
     });
-    await queue.start();
+    await queue.start(options);
     return queue;
   };
   t.after(async () => { queue?.stop(); await rm(dir, { recursive: true, force: true }); });
@@ -34,6 +34,18 @@ async function fixture(t, check) {
     },
   };
 }
+
+test('startup update defers pending matches until the running version is selected', async t => {
+  let calls = 0;
+  const f = await fixture(t, async () => { calls++; return null; });
+  const token = await f.queue.create(input, [id]);
+  const paused = await f.restart({ paused: true });
+  assert.equal(f.timer(), null);
+  assert.equal(paused.get(token).pending.length, 1);
+  paused.resume();
+  await f.tick(30);
+  assert.equal(calls, 1);
+});
 
 test('waiting resumes across restarts, backs off, stores one result and never replays Steam flags', async t => {
   let calls = 0;

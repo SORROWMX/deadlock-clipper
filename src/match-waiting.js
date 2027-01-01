@@ -134,7 +134,7 @@ export function createMatchWaiting({
     }
   }
 
-  async function start() {
+  async function start({ paused = false } = {}) {
     if (!stopped) return;
     await writes;
     let saved;
@@ -149,7 +149,7 @@ export function createMatchWaiting({
         sessions: saved.sessions.map(recover).filter(Boolean) };
     }
     stopped = false;
-    arm();
+    if (!paused) arm();
   }
 
   async function create(input, matchIds) {
@@ -196,5 +196,5 @@ export function createMatchWaiting({
     arm();
   }
 
-  return { start, create, get, cancel, stop, busy: () => Boolean(active) };
+  return { start, resume: () => arm(), create, get, cancel, stop, busy: () => Boolean(active) };
 }

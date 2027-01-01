@@ -131,6 +131,9 @@ const MIME_TYPES = {
 
 const jobs = new Map();
 let installing = false;
+let startup = portable && process.env.CLIPPER_ROLLBACK !== '1' &&
+  process.env.CLIPPER_AUTO_UPDATE !== '0' ? 'checking' : null;
+let startupFailed = false;
 const JOB_TTL_MS = 60 * 60 * 1000;
 
 function createJob(type) {
@@ -606,12 +609,53 @@ async function servePreview(req, res, rawTarget, startS, endS, padS, background)
 // Route Handler
 // ---------------------------------------------------------------------------
 
+async function installRelease(version, res) {
+  installing = true;
+  waiting.stop();
+  try {
+    const id = await stageUpdate(version, { automatic: !res });
+    await new Promise((resolve, reject) => {
+      process.send({ type: 'activate', id }, error => error ? reject(error) : resolve());
+    });
+  } catch (error) {
+    installing = false;
+    await waiting.start().catch(err => console.error(err.message));
+    throw error;
+  }
+  if (res) sendJson(res, 202, { restarting: true, startedAt: STARTED_AT });
+  server.close(() => process.exit(75));
+  setTimeout(() => process.exit(75), 3000).unref();
+}
+
+async function updateOnLaunch() {
+  if (!startup) return;
+  try {
+    const release = await latest(false, 4000);
+    if (newer(release.version, VERSION) && !waiting.busy()) {
+      startup = 'installing';
+      console.log('[update] Installing v' + release.version);
+      await installRelease(release.version);
+      return;
+    }
+  } catch (error) {
+    startupFailed = true;
+    console.warn('[update] Continuing with v' + VERSION, error.message);
+  }
+  startup = null;
+  waiting.resume();
+}
+
 async function handleApi(req, res, url) {
   const pathname = url.pathname;
   const method = req.method || 'GET';
 
   if (method === 'GET' && pathname === '/api/version') {
-    sendJson(res, 200, { version: VERSION, portable, rolledBack: process.env.CLIPPER_ROLLBACK === '1', startedAt: STARTED_AT });
+    sendJson(res, 200, { version: VERSION, portable, startup, startupFailed,
+      rolledBack: process.env.CLIPPER_ROLLBACK === '1', startedAt: STARTED_AT });
+    return;
+  }
+  if (startup) {
+    sendJson(res, 503, { error: 'Приложение запускается. Повторите запрос через несколько секунд.' });
     return;
   }
   if (installing && method !== 'GET' && method !== 'HEAD') {
@@ -635,24 +679,9 @@ async function handleApi(req, res, url) {
       sendJson(res, 409, { error: 'Завершите анализ или экспорт и повторите обновление в установленной сборке.' });
       return;
     }
-    installing = true;
     try {
-      const id = await stageUpdate(body.version);
-      if (waiting.busy()) throw new Error('Идёт проверка матча. Повторите обновление позже.');
-      waiting.stop();
-      process.send({ type: 'activate', id }, error => {
-        if (error) {
-          installing = false;
-          waiting.start().catch(err => console.error(err.message));
-          sendJson(res, 500, { error: 'Не удалось запустить обновление.' });
-          return;
-        }
-        sendJson(res, 202, { restarting: true, startedAt: STARTED_AT });
-        server.close(() => process.exit(75));
-        setTimeout(() => process.exit(75), 3000).unref();
-      });
+      await installRelease(body.version, res);
     } catch (error) {
-      installing = false;
       sendJson(res, 502, { error: error.message });
     }
     return;
@@ -1831,7 +1860,8 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/')) {
       await handleApi(req, res, url);
     } else {
-      await serveStatic(req, res, url.pathname);
+      const launching = startup && ['/', '/index.html'].includes(url.pathname);
+      await serveStatic(req, res, launching ? '/startup.html' : url.pathname);
     }
   } catch (err) {
     if (!res.headersSent) {
@@ -1844,11 +1874,13 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, '127.0.0.1', async () => {
   // Only the instance that actually acquired the port may resume saved work.
-  waitingStarted = waiting.start();
+  waitingStarted = waiting.start({ paused: Boolean(startup) });
   waitingStarted.catch(error => console.error('Cannot restore match queue:', error.message));
   if (process.send && process.env.CLIPPER_INSTALL_ROOT) {
     await waitingStarted.catch(() => {});
     process.send({ type: 'ready' });
+    await updateOnLaunch();
+    if (installing) return;
   }
   const ver = await getFfmpegVersion();
   const enc = await probeEncoders();

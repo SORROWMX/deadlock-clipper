@@ -60,10 +60,10 @@ async function download(url, limit, timeout) {
 }
 
 let cached, pending;
-export async function latest(force = false) {
+export async function latest(force = false, timeout = 15000) {
   const age = Date.now() - (cached?.at || 0);
   if (age < (force ? 10000 : 3600000)) return cached.manifest;
-  if (!pending) pending = download(RELEASES + '/latest/download/update.json', 65536, 15000)
+  if (!pending) pending = download(RELEASES + '/latest/download/update.json', 65536, timeout)
     .then(bytes => {
       const manifest = readManifest(JSON.parse(bytes.toString('utf8')));
       cached = { at: Date.now(), manifest };
@@ -72,11 +72,11 @@ export async function latest(force = false) {
   return pending;
 }
 
-export async function stageUpdate(version) {
+export async function stageUpdate(version, { automatic = false } = {}) {
   if (!portable) throw new Error('Для обновления запустите установленную сборку через start.bat.');
   const m = await latest(true);
   if (m.version !== version || !newer(version, VERSION)) throw new Error('Проверьте версию ещё раз.');
-  const bytes = await download(RELEASES + '/download/v' + version + '/DeadlockClipper-lite.zip', m.size, 90000);
+  const bytes = await download(RELEASES + '/download/v' + version + '/DeadlockClipper-lite.zip', m.size, automatic ? 15000 : 90000);
   checkArchive(bytes, m);
   const id = randomUUID();
   const store = path.join(INSTALL_ROOT, '.clipper-updates');

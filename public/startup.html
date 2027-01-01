@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Запуск · Deadlock Clipper</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0c0f14;
+    color:#f0f3f8; font:16px system-ui,sans-serif; text-align:center }
+  h1 { font-size:22px }
+  p { color:#b3bed1 }
+  progress { accent-color:#ff603d; width:220px; height:6px }
+</style>
+<main>
+  <h1>Deadlock Clipper</h1>
+  <progress aria-label="Запуск"></progress>
+  <p role="status">Проверяем обновления…</p>
+</main>
+<script>
+  const message = document.querySelector('p');
+  const started = Date.now();
+  async function poll() {
+    try {
+      const response = await fetch('/api/version', { cache: 'no-store', signal: AbortSignal.timeout(2000) });
+      if (response.ok) {
+        const info = await response.json();
+        if (!info.startup) return location.replace('/');
+        if (info.startup === 'installing') message.textContent = 'Устанавливаем обновление…';
+      }
+    } catch {
+      message.textContent = 'Перезапускаем приложение…';
+    }
+    if (Date.now() - started < 120000) return setTimeout(poll, 400);
+    document.querySelector('progress').hidden = true;
+    message.textContent = 'Сервер не ответил. Запустите start.bat ещё раз.';
+  }
+  poll();
+</script>
+</html>

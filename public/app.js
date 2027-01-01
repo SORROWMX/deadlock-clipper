@@ -787,6 +787,10 @@ async function checkUpdates(manual = false) {
   try {
     const info = await apiFetch('/api/version');
     $('currentVersion').textContent = 'v' + info.version;
+    if (info.startupFailed && !manual) {
+      status.textContent = 'Автообновление не удалось. Запущена текущая версия. Можно повторить проверку вручную.';
+      return;
+    }
     if (info.rolledBack && !manual) {
       status.textContent = 'Обновление не запустилось. Восстановлена предыдущая версия.';
       showToast(status.textContent, 'warn', 10000);
