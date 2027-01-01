@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import {
   ROOT,
+  DATA_DIR,
   FFMPEG_PATH,
   FFPROBE_PATH,
   THUMBS_DIR,
@@ -27,6 +28,7 @@ import {
   clearApiCaches,
 } from './deadlock-api.js';
 import { analyzeVod, switchMatchPlayer } from './auto-detect.js';
+import { createMatchWaiting } from './match-waiting.js';
 import {
   exportClip,
   canCopyVideo,
@@ -788,6 +790,21 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  const waitingRoute = pathname.match(/^\/api\/waiting\/([a-f0-9-]{36})$/i);
+  if (waitingRoute && (method === 'GET' || method === 'DELETE')) {
+    await waitingStarted;
+    const id = waitingRoute[1];
+    if (method === 'DELETE') {
+      await waiting.cancel(id);
+      sendJson(res, 200, { ok: true });
+    } else {
+      const state = waiting.get(id);
+      if (!state) sendJson(res, 404, { error: 'Очередь ожидания не найдена' });
+      else sendJson(res, 200, state, req);
+    }
+    return;
+  }
+
   // POST /api/analyze
   if (method === 'POST' && pathname === '/api/analyze') {
     const body = await readJsonBody(req);
@@ -822,13 +839,17 @@ async function handleApi(req, res, url) {
 
     (async () => {
       try {
+        const timing = {
+          mergeGapS: body.mergeGapS ?? 9,
+          prePadS: body.prePadS ?? 6,
+          postPadS: body.postPadS ?? 3,
+        };
         const result = await analyzeVod({
           videoPath: targetInput,
           steamId3: body.steamId3,
           matchId: body.matchId,
-          mergeGapS: body.mergeGapS ?? 9,
-          prePadS: body.prePadS ?? 6,
-          postPadS: body.postPadS ?? 3,
+          ...timing,
+          queueMissing: true,
           forceAutoDetect: Boolean(body.forceAutoDetect),
           forceRefetch: Boolean(body.forceRefetch),
           forceRecalibrate: Boolean(body.forceRecalibrate),
@@ -838,6 +859,24 @@ async function handleApi(req, res, url) {
           onMatch: (payload) => emitJobEvent(job, 'match_done', payload),
         });
         if (job.signal.aborted || job.status !== 'running') return;
+        if (result.pendingMatchIds?.length && result.detectedSteamId3) {
+          try {
+            await waitingStarted;
+            result.waitingId = await waiting.create({
+              videoPath: result.videoPath, steamId3: result.detectedSteamId3, ...timing,
+            }, result.pendingMatchIds);
+            result.warning = result.warningWithoutPending ?? null;
+          } catch (error) {
+            console.warn('Cannot save pending matches:', error.message);
+            result.warning = [result.warning, 'Не удалось сохранить очередь. Фоновая проверка не запущена.']
+              .filter(Boolean).join(' ');
+            result.pendingMatchIds = [];
+          }
+          if (job.signal.aborted || job.status !== 'running') {
+            if (result.waitingId) await waiting.cancel(result.waitingId);
+            return;
+          }
+        }
         emitJobEvent(job, 'done', { result });
       } catch (err) {
         if (err?.code === 'JOB_CANCELLED' || job.signal.aborted || job.status !== 'running') {
@@ -1702,6 +1741,25 @@ async function runBatchExport({
 ensureDataDirs();
 setSegmentDiskCacheMaxBytes(getSettings().segmentCacheMaxMb * MB);
 
+const waiting = createMatchWaiting({
+  file: path.join(DATA_DIR, 'match-waiting.json'),
+  async check(input, matchId, signal) {
+    try {
+      const result = await analyzeVod({
+        ...input, matchId, signal, backgroundRetry: true,
+        allowSteam: false, forceRefetch: false, useHudOcr: false,
+      });
+      const match = result.matches.find(m => String(m.matchId) === matchId);
+      if (!match) throw Object.assign(new Error('Матч не найден для выбранного игрока.'), { code: 'NO_MATCHES' });
+      return match;
+    } catch (error) {
+      if (error.code === 'MATCH_NOT_FOUND' && String(error.matchId) === matchId) return null;
+      throw error;
+    }
+  },
+});
+let waitingStarted;
+
 const server = http.createServer(async (req, res) => {
   setCorsHeaders(req, res);
   if (req.method === 'OPTIONS') {
@@ -1734,6 +1792,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '127.0.0.1', async () => {
+  // Only the instance that actually acquired the port may resume saved work.
+  waitingStarted = waiting.start();
+  waitingStarted.catch(error => console.error('Cannot restore match queue:', error.message));
   const ver = await getFfmpegVersion();
   const enc = await probeEncoders();
   console.log(`[deadlock-clipper] http://localhost:${PORT}`);
@@ -1742,6 +1803,7 @@ server.listen(PORT, '127.0.0.1', async () => {
 });
 
 function shutdown() {
+  waiting.stop();
   for (const job of jobs.values()) {
     if (job.status === 'running') {
       try { job.controller.abort(); } catch {}

@@ -157,6 +157,9 @@ const els = {
   forceRecalibrateToggle: $('forceRecalibrateToggle'),
   visualSearchToggle: $('visualSearchToggle'),
   apiBanner: $('apiBanner'),
+  waitingBanner: $('waitingBanner'),
+  waitingStatus: $('waitingStatus'),
+  stopWaitingBtn: $('stopWaitingBtn'),
   apiBannerTitle: $('apiBannerTitle'),
   apiBannerBody: $('apiBannerBody'),
   apiBannerAllowSteamBtn: $('apiBannerAllowSteamBtn'),
@@ -445,7 +448,7 @@ async function apiFetch(url, options = {}) {
   }
   if (!res.ok) {
     const errMsg = data?.error || data?.message || `HTTP ${res.status}`;
-    throw new Error(errMsg);
+    throw Object.assign(new Error(errMsg), { status: res.status });
   }
   return data;
 }
@@ -467,7 +470,7 @@ function flushSessionState() {
   if (!sessionDirty) return;
   sessionDirty = false;
   try {
-    if (!state.analyzeResult || state.clips.length === 0) {
+    if (!state.analyzeResult || (!state.clips.length && !state.analyzeResult.waitingId)) {
       localStorage.removeItem(SESSION_KEY);
       return;
     }
@@ -521,7 +524,7 @@ function loadSessionState() {
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return false;
     const s = JSON.parse(raw);
-    if (!s || typeof s !== 'object' || !Array.isArray(s.clips) || s.clips.length === 0) {
+    if (!s || typeof s !== 'object' || !Array.isArray(s.clips)) {
       return false;
     }
     const version = s.schemaVersion ?? 1;
@@ -531,7 +534,7 @@ function loadSessionState() {
     if (typeof source !== 'string' || !source.trim()) return false;
     s.clips = s.clips.filter((c) => c?.id != null && Number.isFinite(c.vodStartS)
       && Number.isFinite(c.vodEndS) && c.vodEndS > c.vodStartS);
-    if (!s.clips.length) return false;
+    if (!s.clips.length && !s.analyzeResult.waitingId) return false;
     state.videoPath = source;
     state.displaySource =
       typeof s.displaySource === 'string' && s.displaySource.trim()
@@ -574,6 +577,7 @@ function loadSessionState() {
 }
 
 function resetSessionState() {
+  disconnectWaiting(true);
   clearTimeout(sessionSaveTimer);
   sessionSaveTimer = null;
   sessionDirty = false;
@@ -1097,6 +1101,135 @@ function hideApiBanner() {
   els.apiBanner.hidden = true;
 }
 
+// The server owns the retry schedule. The browser only reads its local
+// snapshot, including after reload, and never starts another VOD analysis.
+let waiting = null;
+
+function disconnectWaiting(cancel = false) {
+  const queue = waiting;
+  if (!queue) return;
+  waiting = null;
+  clearInterval(queue.timer);
+  els.waitingBanner.hidden = true;
+  if (cancel) {
+    apiFetch(queue.url, { method: 'DELETE' }).catch(err => {
+      if (err.status !== 404) showToast('Не удалось отменить предыдущую очередь на сервере', 'warn');
+    });
+  }
+}
+
+function finishWaiting() {
+  disconnectWaiting();
+  delete state.analyzeResult.waitingId;
+  delete state.analyzeResult.pendingMatchIds;
+  if (!state.clips.length) renderClipsGrid();
+  updateButtonsState();
+  saveSessionState({ immediate: true });
+}
+
+async function stopWaiting() {
+  const queue = waiting;
+  if (!queue) return;
+  els.stopWaitingBtn.disabled = true;
+  try {
+    await apiFetch(queue.url, { method: 'DELETE', signal: AbortSignal.timeout(10000) });
+  } catch (err) {
+    if (waiting !== queue) return;
+    if (err.status !== 404) {
+      els.stopWaitingBtn.disabled = false;
+      showToast('Не удалось остановить ожидание. Проверьте подключение к серверу.', 'warn');
+      return;
+    }
+  }
+  if (waiting === queue) finishWaiting();
+}
+
+function appendWaitingMatches(ready) {
+  const added = [];
+  for (const match of ready) {
+    if (state.matches.some(m => String(m.matchId) === String(match.matchId))) continue;
+    state.matches.push({ ...match, clips: [] });
+    for (const clip of match.clips || []) {
+      state.clips.push(normalizeClip(clip, match));
+    }
+    added.push('#' + match.matchId);
+  }
+  if (!added.length) return;
+  state.analyzeResult.matches = state.matches;
+  rebuildClipIndex();
+  renderVodMeta(state.analyzeResult);
+  renderMatchTabs();
+  const visible = getVisibleClips();
+  renderClipsGrid(visible, true);
+  updateExportBar(visible);
+  const playing = getClipById(state.preview.clipId);
+  if (playing && !els.previewModal.hidden) syncPreviewHeaderState(playing);
+  showToast('Получены данные ' + added.join(', '), 'ok');
+  saveSessionState({ immediate: true });
+}
+
+async function pollWaiting(queue) {
+  queue.fetching = true;
+  try {
+    const data = await apiFetch(queue.url, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (waiting !== queue || state.isAnalyzing || state.isExporting || state.roster.busy) return;
+    if (data?.id !== queue.id || !Array.isArray(data.pending) || !Array.isArray(data.ready)) {
+      throw new Error('Некорректный ответ очереди');
+    }
+    queue.offline = false;
+    queue.pending = data.pending;
+    state.analyzeResult.pendingMatchIds = data.pending.map(item => String(item.matchId));
+    appendWaitingMatches(data.ready);
+    const errors = (data.errors || []).filter(item => !queue.reported.has(item.matchId));
+    if (errors.length) {
+      errors.forEach(item => queue.reported.add(item.matchId));
+      showApiBanner({ title: 'Проверка матча завершилась ошибкой',
+        message: errors.map(item => '#' + item.matchId + ' — ' + item.message).join(' '), showMatchHint: false });
+    }
+    if (!data.pending.length) return finishWaiting();
+    const next = Math.min(...data.pending.map(item => item.checking ? 0 : item.nextAt));
+    queue.pollAt = Math.max(Date.now() + 2000, Math.min(next, Date.now() + 15000));
+  } catch (err) {
+    if (waiting !== queue) return;
+    if (err.status === 404) {
+      finishWaiting();
+      showApiBanner({ title: 'Очередь не найдена', message: 'Запустите поиск ещё раз.', showMatchHint: false });
+      return;
+    }
+    queue.offline = true;
+    queue.pollAt = Date.now() + 5000;
+  } finally {
+    queue.fetching = false;
+  }
+}
+
+function connectWaiting() {
+  const { waitingId: id, pendingMatchIds = [] } = state.analyzeResult;
+  if (!id) return;
+  const queue = waiting = {
+    id, url: '/api/waiting/' + encodeURIComponent(id), pollAt: 0, reported: new Set(),
+    pending: pendingMatchIds.map(matchId => ({ matchId })),
+  };
+  els.waitingBanner.hidden = false;
+  els.stopWaitingBtn.disabled = false;
+  function tick() {
+    const now = Date.now();
+    const labels = queue.pending.map(item => {
+      const secs = Math.ceil((item.nextAt - now) / 1000);
+      const status = queue.offline ? '' : item.checking ? 'проверяем' :
+        secs > 0 ? 'проверка через ' + formatClock(secs) : 'уточняем статус';
+      return '#' + item.matchId + (status ? ' · ' + status : '');
+    });
+    if (queue.offline) labels.push('Восстанавливаем соединение с сервером…');
+    els.waitingStatus.textContent = labels.join('  /  ');
+    if (!queue.fetching && now >= queue.pollAt && !state.isAnalyzing && !state.isExporting && !state.roster.busy) {
+      pollWaiting(queue);
+    }
+  }
+  queue.timer = setInterval(tick, 1000);
+  tick();
+}
+
 async function loadAccounts() {
   try {
     const data = await apiFetch('/api/accounts');
@@ -1388,6 +1521,8 @@ function attachAnalyzeJob(jobId) {
   bindJobLifecycle(jobId, 'analyze', {
     extraEvents: {
       match_done: ({ result, index }) => {
+        // A cancelled replacement analysis must not orphan the current queue.
+        if (state.analyzeResult?.waitingId) return;
         if (state.activeJobId !== jobId || !Number.isInteger(index) || !result?.matches?.[0]) return;
         applyAnalysis(result, jobId, index);
       },
@@ -1734,6 +1869,7 @@ function applyAnalysis(result, jobId = null, matchIndex = null) {
   // SSE replays completed matches on reconnect. Keep local trims and choices.
   if (partial && continuing && state.matches.some(m => m.matchId === matches[0].matchId)) return;
   if (!continuing) {
+    disconnectWaiting(state.analyzeResult?.waitingId !== result.waitingId);
     resetPreviewSession();
     state.lastMergeGapS = state.mergeGapS;
     state.activeMatchId = 'all';
@@ -1797,8 +1933,9 @@ function applyAnalysis(result, jobId = null, matchIndex = null) {
   updateExportBar(visible);
   const playing = getClipById(state.preview.clipId);
   if (playing && !els.previewModal.hidden) syncPreviewHeaderState(playing);
-  saveSessionState();
+  saveSessionState({ immediate: Boolean(result.waitingId) });
   if (partial) return;
+  connectWaiting();
 
   const totalClips = flatClips.length;
   if (totalClips > 0) {
@@ -1806,7 +1943,7 @@ function applyAnalysis(result, jobId = null, matchIndex = null) {
     schedulePreviewWarmup(isTwitchUrl(state.videoPath) ? 3 : 2);
   } else {
     els.progressPanel.hidden = true;
-    showToast('Киллы для выбранного окна VOD не найдены', 'warn');
+    if (!result.waitingId) showToast('Киллы для выбранного окна VOD не найдены', 'warn');
   }
 
   // Refresh accounts list in case backend auto-saved detected player
@@ -2200,6 +2337,10 @@ function renderClipsGrid(precomputedVisible = null, reuseCards = false) {
     els.emptyTitle.textContent = 'Клипы ещё не найдены';
     els.emptyDesc.textContent =
       'Выберите запись стрима выше, при необходимости укажите Steam ID3 или Match ID, и нажмите «Найти киллы».';
+    if (state.analyzeResult?.waitingId) {
+      els.emptyTitle.textContent = 'Ждём данные об убийствах';
+      els.emptyDesc.textContent = 'Клипы появятся автоматически, когда данные матча станут доступны.';
+    }
     if (els.emptyResetFilterBtn) els.emptyResetFilterBtn.hidden = true;
     return;
   }
@@ -2689,7 +2830,7 @@ function updateButtonsState(selectedCount = getVisibleClips({ sorted: false }).f
   if (switchPlayer) switchPlayer.disabled = busy;
   els.recalcTimingsBtn.disabled = !hasClips || busy;
   els.retryErrorsBtn.disabled = busy;
-  els.resetSessionBtn.hidden = !hasClips;
+  els.resetSessionBtn.hidden = !hasClips && !state.analyzeResult?.waitingId;
   els.resetSessionBtn.disabled = busy;
 
   els.exportCapCutBtn.disabled = busy || selectedCount === 0;
@@ -3694,6 +3835,7 @@ function bindEvents() {
 
   // Friendly API banner
   els.apiBannerCloseBtn.addEventListener('click', hideApiBanner);
+  els.stopWaitingBtn.addEventListener('click', stopWaiting);
   els.apiBannerAllowSteamBtn.addEventListener('click', () => {
     startAnalyze({ overrideAllowSteam: true });
   });
@@ -4559,6 +4701,7 @@ function init() {
   bindEvents();
 
   if (restored) {
+    connectWaiting();
     renderVodMeta(state.analyzeResult);
     renderMatchTabs();
     renderClipsGrid();

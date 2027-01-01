@@ -1004,6 +1004,8 @@ export async function analyzeVod({
   forceAutoDetect = false,
   forceRecalibrate = false,
   forceRefetch = false,
+  queueMissing = false,
+  backgroundRetry = false,
   allowSteam = false,
   useHudOcr = true,
   signal = null,
@@ -1024,6 +1026,17 @@ export async function analyzeVod({
     ? normalizeSteamId3(steamId3)
     : '';
   const cleanMatchId = String(matchId ?? '').replace(/\D+/g, '');
+  if (backgroundRetry) {
+    if (!cleanSteamId3 || !/^[1-9]\d{0,15}$/.test(String(matchId)) || !Number.isSafeInteger(Number(matchId))) {
+      throw Object.assign(new Error('Для фоновой проверки нужны Steam ID3 и номер матча.'), { code: 'INVALID_RETRY' });
+    }
+    // The scheduler owns retries. Never spend the Steam quota or rediscover the player.
+    allowSteam = forceAutoDetect = forceRefetch = useHudOcr = false;
+  }
+  const { load: loadMetadata, prepare } = createMatchLoader({ allowSteam });
+  // An unavailable match must not trigger Twitch authorization or video decoding.
+  let preloadedMetadata = backgroundRetry ? await loadMetadata(cleanMatchId, signal) : null;
+  throwIfAborted(signal);
   // Observe failures immediately even if the VOD probe fails first. Only the
   // consumer decides whether a failed history lookup requires OCR fallback.
   const observe = promise => {
@@ -1053,7 +1066,6 @@ export async function analyzeVod({
   let detectedName = '';
   let detectionMethod = 'api_only';
   let matchedHistoryMatches = [];
-  let preloadedMetadata = null;
   let usedCache = false;
   const warnings = [];
   if (!isTwitch && vodStartUtcS == null && video.creationTimeIso) {
@@ -1068,7 +1080,6 @@ export async function analyzeVod({
   });
   const histories = new Map();
   let stopDiscovery = false;
-  const { load: loadMetadata, prepare } = createMatchLoader({ allowSteam });
   async function preloadMatch(id, percent) {
     const [metadata] = await runAnalysisMatches([id], {
       signal, allowSteam, retryDelay: matchRetryDelay,
@@ -1110,7 +1121,7 @@ export async function analyzeVod({
   if (cleanSteamId3 && !forceAutoDetect) {
     detectedSteamId3 = cleanSteamId3;
     detectionMethod = 'manual';
-    const saved = await loadAccounts();
+    const saved = backgroundRetry ? [] : await loadAccounts();
     const existing = saved.find((a) => a.steamId3 === cleanSteamId3);
     detectedName = existing?.name || '';
     if (!cleanMatchId && isTwitch && vodStartUtcS != null) {
@@ -1327,7 +1338,7 @@ export async function analyzeVod({
   }
 
   // Save/update manually entered Steam ID3 in accounts.json once we proceed
-  if (detectionMethod === 'manual') {
+  if (detectionMethod === 'manual' && !backgroundRetry) {
     try {
       const existing = (await loadAccounts()).find((a) => a.steamId3 === detectedSteamId3);
       if (existing) {
@@ -1391,6 +1402,7 @@ export async function analyzeVod({
   const totalMatches = matchIds.length;
   const matchWarnings = new Array(totalMatches);
   const metadataErrors = new Map();
+  const pending = new Set();
   let missingAlignment = false;
   const makeResult = matches => ({
     sourceType, twitchMeta, usedCache,
@@ -1437,10 +1449,16 @@ export async function analyzeVod({
         if (preloadErrors.has(mId)) throw preloadErrors.get(mId);
         metadata = await loadMetadata(mId, signal, attempt);
       } catch (err) {
-        if (err.matchId === mId && !cleanMatchId && (preloadErrors.has(mId) || matchRetryDelay(err, attempt) === null)) {
+        const missing = err.code === 'MATCH_NOT_FOUND' && err.status === 404;
+        if (err.matchId === mId && (!cleanMatchId || (queueMissing && missing)) &&
+            (preloadErrors.has(mId) || matchRetryDelay(err, attempt) === null)) {
           metadataErrors.set(i, err);
           const reading = ocrMatchIds.find(m => m.matchId === mId);
-          if (err.status !== 404 || !ocrOnlyIds.has(mId) || (reading?.exactCount >= 2 && reading.lastVodS - reading.firstVodS > 10)) {
+          const reliable = !ocrOnlyIds.has(mId) || (reading?.exactCount >= 2 && reading.lastVodS - reading.firstVodS > 10);
+          if (missing && reliable && /^[1-9]\d{0,15}$/.test(mId) && Number.isSafeInteger(Number(mId))) {
+            pending.add(mId);
+          }
+          if (err.status !== 404 || reliable) {
             matchWarnings[i] = err.status === 404 ? err.message : `Матч #${mId} пропущен. ${err.message}`;
           }
           return null;
@@ -1632,7 +1650,7 @@ export async function analyzeVod({
   };
 
   const matchesOut = await runAnalysisMatches(matchIds, {
-    signal, allowSteam, onProgress: reportMatches, retryDelay: matchRetryDelay,
+    signal, allowSteam, onProgress: reportMatches, retryDelay: backgroundRetry ? undefined : matchRetryDelay,
     prepare: workerSignal => prepare(matchIds.filter(id =>
       !preloadErrors.has(id) && !(preloadedMetadata && id === (cleanMatchId || activeMatchId))), workerSignal),
   }, async (id, index, workerSignal, attempt) => {
@@ -1642,7 +1660,7 @@ export async function analyzeVod({
     return match;
   });
 
-  if (matchesOut.length === 0) {
+  if (matchesOut.length === 0 && !pending.size) {
     if (metadataErrors.size && !missingAlignment) {
       const failures = [...metadataErrors.values()];
       throw failures.find(e => e.status !== 404) ?? failures[0];
@@ -1653,7 +1671,9 @@ export async function analyzeVod({
       err.code = missingAlignment ? 'SYNC_UNCONFIRMED' : 'NO_MATCHES';
       throw err;
     }
-    throw new Error(`Игрок ${detectedSteamId3} не найден в указанных матчах (${matchIds.join(', ')}).`);
+    const err = new Error(`Игрок ${detectedSteamId3} не найден в указанных матчах (${matchIds.join(', ')}).`);
+    if (backgroundRetry) err.code = 'NO_MATCHES';
+    throw err;
   }
 
   emit({
@@ -1662,7 +1682,12 @@ export async function analyzeVod({
     message: `Готово! Найдено матчей: ${matchesOut.length}, клипов: ${matchesOut.reduce((s, m) => s + m.clips.length, 0)}`,
   });
 
-  return makeResult(matchesOut);
+  return {
+    ...makeResult(matchesOut),
+    pendingMatchIds: [...new Set(matchIds.filter(id => pending.has(id)))],
+    warningWithoutPending: [...warnings, ...matchWarnings.filter((message, index) =>
+      message && !pending.has(matchIds[index]))].join(' ') || null,
+  };
 }
 
 export function isMatchOffsetCalibrated(calibration, offsetTable, pauseSource = null) {

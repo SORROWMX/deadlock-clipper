@@ -408,6 +408,14 @@
 
       <!-- Right Main Workspace -->
       <main class="studio-workspace">
+        <div class="api-banner waiting-banner" id="waitingBanner" hidden>
+          <div class="api-banner-text">
+            <strong>Ожидание данных матча</strong>
+            <span id="waitingStatus" role="timer"></span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="stopWaitingBtn">Остановить ожидание</button>
+        </div>
+
         <div class="api-banner" id="apiBanner" hidden role="status">
           <div class="api-banner-main">
             <svg class="api-banner-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { EventEmitter, once } from 'node:events';
+import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ROOT } from '../src/ffprobe.js';
@@ -51,28 +52,34 @@ async function fixture(t, respond, batchRows = []) {
     return respond(id, calls.length, success);
   };
   const { createMatchLoader } = await load('match-loader.js');
-  return { api, calls, ids, batches, salts, keys, createMatchLoader, analyze: extra => analyzeVod({ ...options, ...extra }) };
+  return { api, calls, ids, batches, salts, keys, createMatchLoader, dir, analyze: extra => analyzeVod({ ...options, ...extra }) };
 }
 
 test('explicit Twitch account starts history before playback and hero responses arrive', async t => {
   const { analyze } = await fixture(t, (_, n, ok) => ok());
   const fetchMock = globalThis.fetch;
-  let release, releaseHeroes;
-  const pending = new Promise(resolve => { release = resolve; });
-  const heroResponse = new Promise(resolve => { releaseHeroes = resolve; });
-  let waited = false;
-  const timer = setTimeout(() => { waited = true; release(); releaseHeroes(); }, 2000);
-  t.after(() => clearTimeout(timer));
+  // Hold only the responses whose independence we are testing. A later
+  // cache write or slow third match must not affect the ordering check.
+  const requests = new EventEmitter();
+  const started = new Set();
+  const responses = [];
   globalThis.fetch = async (input, options) => {
     const url = new URL(input);
-    if (url.pathname.endsWith('/match-history')) release();
-    if (url.hostname === 'gql.twitch.tv') await pending;
-    if (url.pathname.endsWith('/heroes')) await heroResponse;
-    if (url.pathname.endsWith('/metadata')) releaseHeroes();
+    const endpoint = url.pathname.split('/').at(-1);
+    started.add(endpoint);
+    requests.emit(endpoint);
+    const prerequisite = url.hostname === 'gql.twitch.tv' ? 'match-history'
+      : endpoint === 'heroes' ? 'metadata' : null;
+    if (prerequisite) {
+      if (!started.has(prerequisite)) {
+        await once(requests, prerequisite, { signal: options.signal });
+      }
+      responses.push(endpoint);
+    }
     return fetchMock(input, options);
   };
   const result = await analyze();
-  assert.equal(waited, false);
+  assert.deepEqual(responses, ['gql', 'heroes']);
   assert.equal(result.matches.length, 3);
 });
 
@@ -167,6 +174,7 @@ test('rate limit stops outgoing metadata requests but keeps available matches', 
   const r = await analyze({ allowSteam: true });
   assert.deepEqual(r.matches.map(m => m.matchId), [ids[0]]);
   assert.match(r.warning, /429/);
+  assert.deepEqual(r.pendingMatchIds, []);
   assert.equal(calls.length, 2);
 });
 
@@ -204,8 +212,55 @@ test('persistent 503 and 404 stop after two retries, preserving other matches', 
   assert.deepEqual(r.matches.map(m => m.matchId), [ids[1]]);
   assert.match(r.warning, /101001.*503/);
   assert.match(r.warning, /103003.*404/);
+  assert.deepEqual(r.pendingMatchIds, ['103003']);
+  assert.match(r.warningWithoutPending, /101001.*503/);
+  assert.doesNotMatch(r.warningWithoutPending, /103003/);
   assert.deepEqual(ids.map(id => calls.filter(([n]) => n === id).length), [3, 1, 3]);
   assert.ok(calls.every(([, disabled]) => disabled === 'true'));
+});
+
+test('a known player can wait for an explicit match with no initial clips', async t => {
+  const { analyze } = await fixture(t, () => new Response('', {
+    status: 404, headers: { 'Retry-After': '60' },
+  }));
+  const matchId = '164424168';
+  await assert.rejects(analyze({ matchId }), { code: 'MATCH_NOT_FOUND' });
+  const result = await analyze({ matchId, queueMissing: true });
+  assert.deepEqual(result.matches, []);
+  assert.deepEqual(result.pendingMatchIds, [matchId]);
+  assert.equal(result.detectedSteamId3, '123456789');
+  assert.equal(result.warningWithoutPending, null);
+});
+
+test('one background poll reads only the missing ID, without Steam, playback on 404 or account changes', async t => {
+  const { analyze, dir, calls, salts, keys, batches } = await fixture(t, (_, n, ok) =>
+    n === 1 ? new Response('', { status: 404 }) : ok());
+  const fetchMock = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async (input, options) => {
+    urls.push(new URL(input));
+    return fetchMock(input, options);
+  };
+  const options = { matchId: '164424168', backgroundRetry: true, allowSteam: true,
+    forceRefetch: true, forceAutoDetect: true, useHudOcr: true };
+  await assert.rejects(analyze({ ...options, matchId: '' }), { code: 'INVALID_RETRY' });
+  assert.equal(urls.length, 0);
+  await assert.rejects(analyze(options), { code: 'MATCH_NOT_FOUND', matchId: options.matchId });
+  assert.deepEqual(calls, [[164424168, 'true']]);
+  assert.deepEqual(salts, ['true']);
+  assert.deepEqual(batches, [options.matchId]);
+  assert.equal(urls.length, 3);
+  const result = await analyze(options);
+  assert.deepEqual(result.matches.map(m => m.matchId), [164424168]);
+  assert.deepEqual(result.pendingMatchIds, []);
+  assert.deepEqual(calls, [[164424168, 'true'], [164424168, 'true']]);
+  assert.deepEqual(keys, []);
+  assert.ok(urls.every(u => !u.pathname.includes('match-history') && !u.searchParams.has('force_refetch')));
+  const accounts = await readFile(path.join(dir, 'data/accounts.json'), 'utf8').catch(err => {
+    if (err.code !== 'ENOENT') throw err;
+    return '[]';
+  });
+  assert.deepEqual(JSON.parse(accounts), []);
 });
 
 test('one ClickHouse batch rescues missing matches without credentials or poisoning full cache', async t => {
