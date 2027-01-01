@@ -1,0 +1,64 @@
+name: Publish Lite
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-lite
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && github.repository == 'SORROWMX/deadlock-clipper'
+    environment: lite-release
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Choose next version and notes
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/prepare-release.mjs "$env:GITHUB_SHA"
+      - name: Build and test unpacked Lite
+        if: steps.version.outputs.tag
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          ffmpeg -version
+          ffprobe -version
+          ./scripts/build-portable.ps1 -Lite
+          Expand-Archive dist/DeadlockClipper-lite.zip dist/test-package
+          Set-Location dist/test-package
+          node --check public/app.js
+          if ($LASTEXITCODE) { exit 1 }
+          node --check src/server.js
+          if ($LASTEXITCODE) { exit 1 }
+          node --test
+      - name: Sign verified package
+        if: steps.version.outputs.tag
+        env:
+          CLIPPER_RELEASE_KEY: ${{ secrets.CLIPPER_RELEASE_KEY }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: node scripts/sign-release.mjs "$env:TAG"
+      - name: Publish only while this commit is current
+        if: steps.version.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $current = gh api "repos/$env:GITHUB_REPOSITORY/commits/main" --jq .sha
+          if ($LASTEXITCODE) { exit 1 }
+          if ($current -ne $env:GITHUB_SHA) { Write-Host 'Superseded by another push'; exit 0 }
+          gh release create $env:TAG dist/DeadlockClipper-lite.zip dist/update.json --target $env:GITHUB_SHA --title "Deadlock Clipper $env:TAG" --notes-file RELEASE.md

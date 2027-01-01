@@ -37,7 +37,7 @@ try {
         $dstDir = Join-Path $pkgDir $dirName
         New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
         Get-ChildItem -Path $srcDir -Recurse -File | Where-Object { $_.Extension -notin @(".tmp", ".bak", ".orig") } | ForEach-Object {
-            if ($_.Name -in @('publish-release.ps1', 'sign-release.mjs')) { return }
+            if ($_.Name -in @('publish-release.ps1', 'sign-release.mjs', 'prepare-release.mjs')) { return }
             $rel = $_.FullName.Substring($srcDir.Length).TrimStart('\', '/')
             $targetFile = Join-Path $dstDir $rel
             $targetParent = Split-Path -Parent $targetFile

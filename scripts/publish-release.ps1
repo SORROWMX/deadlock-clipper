@@ -7,7 +7,6 @@ $changes = git status --porcelain
 if ($LASTEXITCODE -or $changes) { throw 'Commit changes before publishing' }
 $remote = gh api "repos/$repo/commits/main" --jq .sha
 if ($LASTEXITCODE -or $remote -ne $head) { throw 'Push HEAD to main before publishing' }
-$tag = 'v' + (Get-Content package.json -Raw | ConvertFrom-Json).version
 $secure = Get-Content (Join-Path $env:LOCALAPPDATA 'DeadlockClipper\release-signing.dpapi') -Raw | ConvertTo-SecureString
 $env:PATH = "$PWD\bin;$env:PATH"
 $stage = Join-Path $PWD ('dist\release-' + [guid]::NewGuid())
@@ -17,6 +16,9 @@ if ($LASTEXITCODE) { throw 'Cannot export source' }
 Expand-Archive "$stage\source.zip" "$stage\source"
 Push-Location "$stage\source"
 try {
+    $tag = node scripts/prepare-release.mjs $head
+    if ($LASTEXITCODE) { throw 'Cannot prepare release' }
+    if ($tag -notmatch '^v\d+\.\d+\.\d+$') { Write-Host $tag; return }
     & .\scripts\build-portable.ps1 -Lite
     Expand-Archive dist\DeadlockClipper-lite.zip "$stage\package"
     Push-Location "$stage\package"
