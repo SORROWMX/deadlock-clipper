@@ -3,7 +3,8 @@ import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { newer } from '../src/updates.js';
 
 const repo = 'SORROWMX/deadlock-clipper';
-const api = endpoint => JSON.parse(execFileSync('gh', ['api', 'repos/' + repo + '/' + endpoint], { encoding: 'utf8' }));
+const api = (endpoint, filter = '.') => JSON.parse(execFileSync('gh',
+  ['api', 'repos/' + repo + '/' + endpoint, '--jq', filter], { encoding: 'utf8' }));
 const head = process.argv[2];
 if (!/^[0-9a-f]{40}$/.test(head)) throw Error('Expected commit SHA');
 const last = api('releases/latest');
@@ -14,7 +15,9 @@ const parts = previous.split('.');
 const version = newer(pkg.version, previous) ? pkg.version :
   [parts[0], parts[1], Number(parts[2]) + 1].join('.');
 if (!newer(version, previous)) throw Error('Invalid release version');
-const changes = api('compare/' + last.tag_name + '...' + head);
+// Exclude patch bodies so large pushes cannot overflow the child process buffer.
+const changes = api('compare/' + last.tag_name + '...' + head,
+  '{status, files: [.files[] | {filename}], commits: [.commits[-20:][] | {commit: {message: .commit.message[:300]}}]}');
 if (changes.status === 'identical' || api('commits/main').sha !== head) {
   console.log('Already released or superseded by a newer push.');
   process.exit(0);
