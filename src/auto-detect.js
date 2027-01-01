@@ -252,8 +252,11 @@ export async function sampleCenterBadgeScores(
   ];
 
   let rawBuf;
+  const decodeTimeoutMs = useReconnect
+    ? Math.min(60_000, Math.max(30_000, Math.round(safeDuration * 900)))
+    : Math.min(60_000, Math.max(12_000, Math.round(safeDuration * 700)));
   try {
-    rawBuf = await runAnalysisFfmpeg(FFMPEG_PATH, args, { signal, timeoutMs: useReconnect ? 30_000 : 12_000 });
+    rawBuf = await runAnalysisFfmpeg(FFMPEG_PATH, args, { signal, timeoutMs: decodeTimeoutMs });
   } catch (err) {
     if (signal?.aborted || err.code === 'JOB_CANCELLED') throw createAbortError();
     console.warn('[HUD] FFmpeg sample failed', err.code || err.signal);

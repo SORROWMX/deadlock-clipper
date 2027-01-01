@@ -2150,7 +2150,7 @@ function renderMatchTabs() {
   els.matchTabs.innerHTML = html;
 }
 
-const PENALTY_TAGS = new Set(['Размен', 'Затяжной']);
+const PENALTY_TAGS = new Set(['Размен', 'Затяжной', 'После смерти']);
 const BONUS_TAGS = new Set(['Мид-босс', 'Мид-босс ±35 с', 'Способность', 'Ваншот', 'Бёрст', 'Мили', 'Хедшот', 'Дальний']);
 
 function getClipScore(clip) {

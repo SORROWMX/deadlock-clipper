@@ -663,12 +663,8 @@ function inferKillMethods(sortedStats, kills) {
     if (!next) continue;
     const lo = prev ? Number(prev.time_stamp_s) : -Infinity;
     const hi = Number(next.time_stamp_s);
-    // Only infer when this is the sole player kill inside the snapshot interval
-    let countInInterval = 0;
-    for (const other of kills) {
-      if (other.gameTimeS > lo && other.gameTimeS <= hi) countInInterval++;
-    }
-    if (countInInterval !== 1) continue;
+    const countInInterval = kills.filter((other) => other.gameTimeS > lo && other.gameTimeS <= hi).length;
+    if (countInInterval < 1) continue;
 
     // Missing counters are not evidence of a zero baseline in a later snapshot.
     const hits = [];
@@ -676,9 +672,13 @@ function inferKillMethods(sortedStats, kills) {
       const field = method + '_kills';
       if (next[field] == null || (prev && prev[field] == null)) continue;
       const delta = Number(next[field]) - (prev ? Number(prev[field]) : 0);
-      if (delta !== 0) hits.push({ method, delta });
+      if (delta > 0) hits.push({ method, delta });
     }
-    if (hits.length === 1 && hits[0].delta === 1) k.killMethod = hits[0].method;
+    // Assign when every kill in the interval is unambiguously of the same single method
+    // (e.g. delta === 2 for melee across 2 kills, with no other method changing).
+    if (hits.length === 1 && hits[0].delta === countInInterval) {
+      k.killMethod = hits[0].method;
+    }
   }
 }
 
@@ -694,9 +694,13 @@ export function extractKillsForPlayer(metadata, accountId, heroMap = null) {
   const targetTeam = target.team;
   const targetStats = getSortedStats(target);
   const targetFinalNw = Number(target.net_worth) || 0;
-  const ownDeathTimes = (Array.isArray(target.death_details) ? target.death_details : [])
-    .map((d) => Number(d.game_time_s))
-    .filter((t) => Number.isFinite(t));
+  const ownDeaths = (Array.isArray(target.death_details) ? target.death_details : [])
+    .map((d) => ({
+      gameTimeS: Number(d.game_time_s),
+      deathDurationS: Math.max(0, Number(d.death_duration_s) || 0),
+    }))
+    .filter((d) => Number.isFinite(d.gameTimeS));
+  const ownDeathTimes = ownDeaths.map((d) => d.gameTimeS);
 
   const midBossTimes = (Array.isArray(info.mid_boss) ? info.mid_boss : [])
     .map((b) => Number(b?.destroyed_time_s))
@@ -743,6 +747,9 @@ export function extractKillsForPlayer(metadata, accountId, heroMap = null) {
       const nearMidBossTime = midBossTimes.some((bt) => Math.abs(bt - gameTimeS) <= 35);
       const isLateGame = deathDurationS >= 55;
       const isTrade = ownDeathTimes.some((dt) => dt >= gameTimeS - 1 && dt <= gameTimeS + 5);
+      const isPostDeath = ownDeaths.some(
+        (d) => d.deathDurationS > 0 && gameTimeS > d.gameTimeS && gameTimeS <= d.gameTimeS + d.deathDurationS
+      );
 
       let isRevenge = false;
       if (d.death_pos) {
@@ -773,6 +780,7 @@ export function extractKillsForPlayer(metadata, accountId, heroMap = null) {
         nearMidBossTime,
         isLateGame,
         isTrade,
+        isPostDeath,
         isRevenge,
         killMethod: null,
       });
@@ -840,6 +848,7 @@ export function resolveOffsetFromTable(offsetTable, fallbackOffsetS, gameTimeS) 
 
 const TAG_PRIORITY = {
   'Ваншот': 100,
+  'После смерти': 98,
   'Размен': 95,
   'Мид-босс ±35 с': 60,
   'Мили': 85,
@@ -961,6 +970,11 @@ export function scoreClipHighlight(clip, kills) {
     score -= 18;
     scoreReasons.push({ label: 'Размен', pts: -18 });
     tagSet.add('Размен');
+  }
+  if (list.some((k) => k.isPostDeath) && !list.some((k) => !k.isPostDeath)) {
+    score -= 22;
+    scoreReasons.push({ label: 'После смерти', pts: -22 });
+    tagSet.add('После смерти');
   }
 
   const clampedScore = Math.max(1, Math.min(100, Math.round(score)));
