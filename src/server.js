@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { demoScores } from './demo-query.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -738,6 +739,22 @@ async function handleApi(req, res, url) {
       }
     }
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/demo') {
+    const host = req.headers.host;
+    if (!['localhost:' + PORT, '127.0.0.1:' + PORT].includes(host) ||
+        req.headers.origin !== 'http://' + host || req.headers['x-clipper-demo'] !== 'score') {
+      return sendJson(res, 403, {error:'Только из приложения'});
+    }
+    const body = await readJsonBody(req, 128 * 1024);
+    try {
+      sendJson(res, 200, await demoScores(body));
+    } catch (err) {
+      console.warn('[Demo Query]', err.message);
+      sendJson(res, 200, {clips:[], unavailable:true});
+    }
     return;
   }
 

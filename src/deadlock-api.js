@@ -847,6 +847,12 @@ export function resolveOffsetFromTable(offsetTable, fallbackOffsetS, gameTimeS) 
 }
 
 const TAG_PRIORITY = {
+  'На грани': 99,
+  'Сбил ульту': 97,
+  'Тяжёлый удар': 92,
+  'Ульта': 81,
+  'Соло-урон': 77,
+  'Добивание': 76,
   'Ваншот': 100,
   'После смерти': 98,
   'Размен': 95,
@@ -907,14 +913,27 @@ export function scoreClipHighlight(clip, kills) {
   }
 
   // Unambiguous kill method (pick highest-value method in multi-kill group)
-  const methodPriority = { melee: 3, headshot: 2, ability: 1 };
+  const methodPriority = { heavy: 5, melee: 4, headshot: 3, ultimate: 2, ability: 1 };
   let bestMethod = null;
   for (const k of list) {
     if (k.killMethod && (bestMethod == null || (methodPriority[k.killMethod] || 0) > (methodPriority[bestMethod] || 0))) {
       bestMethod = k.killMethod;
     }
   }
-  if (bestMethod === 'melee') {
+  function bonus(label, pts) {
+    score += pts;
+    scoreReasons.push({ label, pts });
+    tagSet.add(label);
+  }
+  if (list.some(k => k.demo?.lowHp)) bonus('На грани', 25);
+  if (list.some(k => k.demo?.interrupted)) bonus('Сбил ульту', 20);
+  if (list.some(k => k.demo?.share > 0.85)) bonus('Соло-урон', 10);
+  else if (list.length && list.every(k => k.demo?.share != null && k.demo.share < 0.15)) bonus('Добивание', -10);
+  if (bestMethod === 'heavy') {
+    bonus('Тяжёлый удар', 20);
+  } else if (bestMethod === 'ultimate') {
+    bonus('Ульта', 12);
+  } else if (bestMethod === 'melee') {
     score += 16;
     scoreReasons.push({ label: 'Мили', pts: 16 });
     tagSet.add('Мили');
@@ -941,7 +960,7 @@ export function scoreClipHighlight(clip, kills) {
     score += 12;
     scoreReasons.push({ label: 'Дальний', pts: 12 });
     tagSet.add('Дальний');
-  } else if (minDist != null && minDist <= 4 && bestMethod !== 'melee') {
+  } else if (minDist != null && minDist <= 4 && bestMethod !== 'melee' && bestMethod !== 'heavy') {
     score += 6;
     scoreReasons.push({ label: 'В упор', pts: 6 });
     tagSet.add('В упор');

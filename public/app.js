@@ -578,6 +578,7 @@ function loadSessionState() {
 }
 
 function resetSessionState() {
+  $('demoStatus').hidden = true;
   disconnectWaiting(true);
   clearTimeout(sessionSaveTimer);
   sessionSaveTimer = null;
@@ -1220,6 +1221,7 @@ function appendWaitingMatches(ready) {
   const playing = getClipById(state.preview.clipId);
   if (playing && !els.previewModal.hidden) syncPreviewHeaderState(playing);
   showToast('Получены данные ' + added.join(', '), 'ok');
+  queueDemoScores();
   saveSessionState({ immediate: true });
 }
 
@@ -1917,6 +1919,71 @@ function normalizeClip(c, m, isFullClip = false) {
   };
 }
 
+const demoJobs = new WeakMap();
+let activeDemos = 0;
+
+function queueDemoScores() {
+  const status = $('demoStatus');
+  const jobs = [];
+  for (const match of state.matches) {
+    const clips = state.clips.filter(c => String(c.matchId) === String(match.matchId) &&
+      !isImportedClip(c) && c.victims?.length);
+    const accountId = match.roster?.find(p => p.isSelected)?.accountId || state.analyzeResult?.detectedSteamId3;
+    if (!clips.length || !accountId) continue;
+    if (!demoJobs.has(match)) demoJobs.set(match, {match, clips, accountId, phase:'queued'});
+    jobs.push(demoJobs.get(match));
+  }
+  status.hidden = !jobs.length;
+  if (!jobs.length) return;
+  const finished = jobs.filter(j => j.phase === 'done');
+  const updated = jobs.flatMap(j => j.clips).reduce((n,c) => n + (c.demoKills || 0), 0);
+  const total = jobs.flatMap(j => j.clips).reduce((n,c) => n + c.victims.length, 0);
+  status.textContent = finished.length < jobs.length
+    ? 'Демо ' + finished.length + '/' + jobs.length
+    : updated ? 'Демо · ' + updated + '/' + total + ' киллов' : 'Базовые оценки';
+  status.title = 'Demo Query · для неподтверждённых убийств сохранены базовые оценки.\n' +
+    jobs.map(j => '#' + j.match.matchId + ' · ' + (j.note || 'в обработке')).join('\n');
+  for (const job of jobs) {
+    if (activeDemos >= 2) break;
+    if (job.phase !== 'queued') continue;
+    job.phase = 'running';
+    activeDemos++;
+    loadDemoScores(job).catch(err => {
+      job.note = 'нет данных';
+      console.warn('[Demo Query]', err.message);
+    }).finally(() => {
+      activeDemos--;
+      job.phase = 'done';
+      if (!state.analyzeResult?.partialJobId) queueDemoScores();
+    });
+  }
+}
+
+async function loadDemoScores(job) {
+  const {match, clips, accountId} = job;
+  const groups = clips.map(c => ({id:c.id, victims:c.victims.map(({gameTimeS,accountId}) => ({gameTimeS,accountId}))}));
+  const data = await apiFetch('/api/demo', {
+    method:'POST', headers:{'Content-Type':'application/json','X-Clipper-Demo':'score'},
+    body:JSON.stringify({matchId:match.matchId, accountId, groups}),
+  });
+  if (!state.matches.includes(match)) return;
+  job.note = data.clips.length ? (data.cached ? 'из кэша' : 'готово') : 'нет подтверждения';
+  const changed = new Set();
+  for (const {id,score,tags,scoreReasons,demoKills} of data.clips) {
+    const clip = getClipById(id);
+    if (!clips.includes(clip)) continue;
+    Object.assign(clip,{score,tags,scoreReasons,demoKills});
+    changed.add(id);
+  }
+  if (!changed.size) return;
+  const visible = getVisibleClips();
+  renderClipsGrid(visible, true, changed);
+  updateExportBar(visible);
+  const playing = getClipById(state.preview.clipId);
+  if (playing && !els.previewModal.hidden) syncPreviewHeaderState(playing);
+  saveSessionState();
+}
+
 function applyAnalysis(result, jobId = null, matchIndex = null) {
   const partial = matchIndex !== null;
   const continuing = jobId && state.analyzeResult?.partialJobId === jobId;
@@ -1924,6 +1991,7 @@ function applyAnalysis(result, jobId = null, matchIndex = null) {
   // SSE replays completed matches on reconnect. Keep local trims and choices.
   if (partial && continuing && state.matches.some(m => m.matchId === matches[0].matchId)) return;
   if (!continuing) {
+    $('demoStatus').hidden = true;
     disconnectWaiting(state.analyzeResult?.waitingId !== result.waitingId);
     resetPreviewSession();
     state.lastMergeGapS = state.mergeGapS;
@@ -1991,6 +2059,7 @@ function applyAnalysis(result, jobId = null, matchIndex = null) {
   saveSessionState({ immediate: Boolean(result.waitingId) });
   if (partial) return;
   connectWaiting();
+  queueDemoScores();
 
   const totalClips = flatClips.length;
   if (totalClips > 0) {
@@ -2190,6 +2259,7 @@ function formatScoreTooltip(clip) {
     const lines = clip.scoreReasons.map(
       (r) => `${r.label}: ${r.pts >= 0 ? '+' : ''}${r.pts}`,
     );
+    if (clip.demoKills) lines.push('Demo Query · подтверждено ' + clip.demoKills + '/' + clip.killCount);
     return header ? `${header}\n${lines.join('\n')}` : lines.join('\n');
   }
   return header;
@@ -2224,7 +2294,8 @@ function hasActiveFilters() {
 }
 
 function isTradeClip(c) {
-  return Array.isArray(c.tags) && c.tags.includes('Размен');
+  // The card only keeps three tags. Demo bonuses can push a trade out of that list.
+  return Boolean(c.tags?.includes('Размен') || c.scoreReasons?.some(r => r.label === 'Размен'));
 }
 
 function isMultiClip(c) {
@@ -2379,7 +2450,7 @@ function loadingGridThumbs() {
   return [...pendingThumbs].filter(img => img.isConnected && !img.complete);
 }
 
-function renderClipsGrid(precomputedVisible = null, reuseCards = false) {
+function renderClipsGrid(precomputedVisible = null, reuseCards = false, changedScores = null) {
   const visible = Array.isArray(precomputedVisible) ? precomputedVisible : getVisibleClips();
   if (!visible.length) {
     els.clipsGrid.replaceChildren();
@@ -2434,6 +2505,12 @@ function renderClipsGrid(precomputedVisible = null, reuseCards = false) {
       } else {
         cards.delete(clip.id);
         card.dataset.index = index;
+        if (changedScores?.has(clip.id)) {
+          template.innerHTML = buildClipCardHtml(clip, showMatchInfo, index);
+          const fresh = template.content.firstElementChild;
+          for (const name of ['is-tier-top','is-tier-good']) card.classList.toggle(name, fresh.classList.contains(name));
+          for (const row of ['.clip-meta-row','.clip-sub-row']) card.querySelector(row).replaceWith(fresh.querySelector(row));
+        }
       }
       if (grid.children[index] !== card) grid.insertBefore(card, grid.children[index] || null);
     });
@@ -2469,7 +2546,7 @@ function buildClipCardHtml(c, showMatchInfo, index = 99) {
   const scoreVal = getClipScore(c);
   const hasScore = !isClipItem && Number.isFinite(scoreVal);
   const tierClass = hasScore ? getScoreTierClass(scoreVal) : '';
-  const hasTradeTag = Array.isArray(c.tags) && c.tags.includes('Размен');
+  const hasTradeTag = isTradeClip(c);
   if (hasScore) {
     if (tierClass === 'is-top') classes.push('is-tier-top');
     else if (tierClass === 'is-good') classes.push('is-tier-good');
@@ -3219,6 +3296,7 @@ async function handleSwitchPlayer(accountId) {
     updateExportBar();
     saveSessionState();
     if (payload.linkTwitchLogin) loadAccounts();
+    queueDemoScores();
 
     closeModal('rosterModal');
     showToast(`Игрок изменён: ${updatedMatch.heroName || accountId} (${newMatchClips.length} клип.)`, 'ok');
@@ -4778,6 +4856,7 @@ function init() {
 
   if (restored) {
     connectWaiting();
+    queueDemoScores();
     renderVodMeta(state.analyzeResult);
     renderMatchTabs();
     renderClipsGrid();
