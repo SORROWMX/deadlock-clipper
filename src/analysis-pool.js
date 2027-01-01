@@ -1,4 +1,5 @@
 import { createAbortError, runRawStdout, throwIfAborted } from './ffprobe.js';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // Cancel queued work immediately. Running work retains its slot through cleanup.
 export function createTaskLimiter(limit) {
@@ -42,35 +43,48 @@ export function runAnalysisFfmpeg(exe, args, opts = {}) {
 
 // Each worker owns at most one match. On failure stop the sibling and wait
 // for cleanup before allowing the job to emit its terminal event.
-export async function runAnalysisMatches(ids, { signal, allowSteam, onProgress }, analyze) {
+export async function runAnalysisMatches(ids, { signal, allowSteam, onProgress, retryDelay, prepare }, analyze) {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   throwIfAborted(signal);
   signal?.addEventListener('abort', cancel, { once: true });
-  let next = 0;
+  const queue = ids.map((_, index) => ({ index, attempt: 0, readyAt: 0 }));
   let error;
   const results = new Array(ids.length);
-  const active = new Set();
+  const active = new Map();
   let completed = 0;
-  const report = () => onProgress?.({ active: [...active], completed, total: ids.length });
+  const report = () => onProgress?.({
+    active: [...active.keys()], completed, total: ids.length,
+    retrying: [...active].filter(([, attempt]) => attempt > 0).map(([index]) => index),
+  });
   async function worker() {
-    while (!controller.signal.aborted && next < ids.length) {
-      const index = next++;
+    while (!controller.signal.aborted && queue.length) {
+      const { index, attempt, readyAt } = queue.shift();
       try {
-        active.add(index);
+        active.set(index, attempt);
         report();
-        results[index] = await analyze(ids[index], index, controller.signal);
+        const wait = readyAt - Date.now();
+        if (wait > 0) await delay(wait, null, { signal: controller.signal });
+        results[index] = await analyze(ids[index], index, controller.signal, attempt);
         if (controller.signal.aborted) return;
         active.delete(index);
         completed++;
         report();
       } catch (err) {
-        error ??= err;
+        if (controller.signal.aborted) return;
+        const ms = retryDelay?.(err, attempt);
+        if (Number.isFinite(ms) && ms >= 0) {
+          active.delete(index);
+          queue.push({ index, attempt: attempt + 1, readyAt: Date.now() + ms });
+          continue;
+        }
+        error = err;
         cancel();
       }
     }
   }
   try {
+    prepare?.(controller.signal);
     // A speculative second request must never spend a Steam quota.
     await Promise.all(allowSteam ? [worker()] : [worker(), worker()]);
     throwIfAborted(signal);

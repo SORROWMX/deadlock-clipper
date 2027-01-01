@@ -613,7 +613,6 @@ async function handleApi(req, res, url) {
       computeSrcBuildId(),
       Promise.all([fsp.access(FFMPEG_PATH), fsp.access(FFPROBE_PATH)]).then(() => true, () => false),
     ]);
-    const pubSettings = getPublicSettings();
     sendJson(res, 200, {
       ok,
       ffmpegPath: FFMPEG_PATH,
@@ -625,8 +624,6 @@ async function handleApi(req, res, url) {
       buildId: BOOT_BUILD_ID,
       currentBuildId,
       stale: BOOT_BUILD_ID !== currentBuildId,
-      hasApiKey: pubSettings.hasApiKey,
-      apiKeySource: pubSettings.apiKeySource,
     });
     return;
   }
@@ -643,8 +640,6 @@ async function handleApi(req, res, url) {
     let saved;
     try {
       saved = await saveSettings({
-        deadlockApiKey: body.deadlockApiKey,
-        clearApiKey: body.clearApiKey === true,
         segmentCacheMaxMb: body.segmentCacheMaxMb,
       });
     } catch (err) {
@@ -788,7 +783,7 @@ async function handleApi(req, res, url) {
       const status = await checkMatchCache(rawMatchId);
       sendJson(res, 200, status);
     } catch (err) {
-      sendJson(res, err?.status === 429 ? 429 : 500, { error: err?.message || 'Ошибка проверки кэша матча' });
+      sendJson(res, err?.status || 502, { code: err?.code, error: err?.message || 'Ошибка проверки кэша матча' });
     }
     return;
   }
@@ -881,7 +876,7 @@ async function handleApi(req, res, url) {
       });
       sendJson(res, 200, result, req);
     } catch (err) {
-      const code = err?.code === 'NOT_IN_S3' ? 404 : 400;
+      const code = err?.status || 400;
       sendJson(res, code, { error: err?.message || 'Не удалось переключить игрока' });
     }
     return;

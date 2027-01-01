@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, CACHE_DIR, SEGMENTS_DIR, THUMBS_DIR, PREVIEWS_DIR, ACCOUNTS_FILE, readJsonSafe, writeJsonAtomic, throwIfAborted } from './ffprobe.js';
-import { getEffectiveApiKey } from './settings.js';
+import { fetchMatchSalts } from './match-salts.js';
 import { readStoredJson, serializeUpdates } from './json-store.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -132,10 +132,6 @@ function buildApiHeaders() {
     'User-Agent': USER_AGENT,
     'Accept': 'application/json',
   };
-  const apiKey = getEffectiveApiKey();
-  if (apiKey) {
-    headers['X-API-Key'] = apiKey;
-  }
   return headers;
 }
 
@@ -152,13 +148,16 @@ function parseRateLimitSeconds(bodyText, retryAfterHeader) {
   }
   const ra = Number(retryAfterHeader);
   if (Number.isFinite(ra) && ra > 0) return Math.ceil(ra);
+  if (retryAfterHeader && !Number.isFinite(ra)) {
+    const seconds = Math.ceil((Date.parse(retryAfterHeader) - Date.now()) / 1000);
+    if (seconds > 0) return seconds;
+  }
   return null;
 }
 
 function formatRateLimitMessage(waitSeconds) {
-  const mins = waitSeconds ? Math.max(1, Math.ceil(waitSeconds / 60)) : null;
-  const waitText = mins ? `Повторите через ${mins} мин.` : 'Повторите позже.';
-  return `Матч ещё не в кэше/S3 — упёрлись в лимит запросов к Steam (2/час с IP, или 20/час с API-ключом). ${waitText}`;
+  const waitText = waitSeconds ? `Повторите через ${waitSeconds} с.` : 'Повторите позже.';
+  return `Лимит запросов Deadlock API (HTTP 429). ${waitText}`;
 }
 
 async function fetchJson(url, { timeoutMs = 25_000, retries = 1, signal } = {}) {
@@ -179,15 +178,20 @@ async function fetchJson(url, { timeoutMs = 25_000, retries = 1, signal } = {}) 
       if (!res.ok) {
         const body = await res.text().catch(() => '');
         if (res.status === 429) {
-          const waitS = parseRateLimitSeconds(body, res.headers.get('retry-after'));
+          const waitS = parseRateLimitSeconds('', res.headers.get('retry-after')) ??
+            parseRateLimitSeconds(body, null);
           const err = new Error(formatRateLimitMessage(waitS));
           err.status = 429;
+          err.code = 'API_RATE_LIMIT';
           err.isRateLimit = true;
           err.retryAfterS = waitS;
           throw err;
         }
-        const err = new Error(`Deadlock API HTTP ${res.status}: ${body.slice(0, 200) || res.statusText}`);
+        const err = new Error(`Deadlock API вернул HTTP ${res.status}.`);
         err.status = res.status;
+        err.code = 'API_HTTP_ERROR';
+        err.retryAfterS = parseRateLimitSeconds('', res.headers.get('retry-after'));
+        if (err.retryAfterS) err.message += ` Повторите через ${err.retryAfterS} с.`;
         throw err;
       }
       return await res.json();
@@ -488,7 +492,7 @@ export async function fetchMatchHistoryInfo(steamId3, { forceRefetch = false, ma
   }
 
   try {
-    // Only append force_refetch when explicitly requested (it consumes strict 2/hour IP quota!)
+    // Only append force_refetch when explicitly requested (it consumes strict history refresh quota!)
     const query = forceRefetch ? '?force_refetch=true' : '';
     const data = await fetchJson(`${API_BASE}/v1/players/${cleanId}/match-history${query}`, {
       timeoutMs: 20_000,
@@ -518,6 +522,23 @@ export async function fetchMatchHistory(steamId3, options = {}) {
   return info.matches;
 }
 
+function validMetadata(data, id) {
+  const info = getMatchInfo(data);
+  return Array.isArray(info.players) && info.players.length > 0 &&
+    (info.match_id == null || String(info.match_id) === id);
+}
+
+// Only retry failed metadata reads, never rendering, synchronization or Steam.
+export function matchRetryDelay(error, attempt) {
+  if (!error?.matchId || error.retryAfterS > 10 || attempt >= 2) return null;
+  if (error.status === 429) return error.retryAfterS && !error.steamRequest ? error.retryAfterS * 1000 : null;
+  const transient = [404, 408, 500, 502, 503, 504].includes(error.status) ||
+    ['NETWORK_TIMEOUT', 'API_NETWORK_ERROR', 'INVALID_METADATA'].includes(error.code);
+  const backoff = [2000, 8000][attempt];
+  if (!transient || !backoff) return null;
+  return Math.max(backoff, (error.retryAfterS || 0) * 1000);
+}
+
 export async function fetchMatchMetadata(matchId, { allowSteam = false, cacheOnly = false, signal } = {}) {
   throwIfAborted(signal);
   const cleanId = String(matchId ?? '').replace(/\D+/g, '').trim();
@@ -527,15 +548,15 @@ export async function fetchMatchMetadata(matchId, { allowSteam = false, cacheOnl
 
   const memHit = getMatchMemCache(cleanId);
   if (memHit) {
-    return memHit;
+    return { ...memHit, metadataSource: 'local' };
   }
 
   ensureDataDirs();
   const cacheFile = path.join(CACHE_DIR, `match_${cleanId}.json`);
   const cached = await readJsonSafe(cacheFile, null);
-  if (cached && (cached.match_info || cached.players)) {
+  if (validMetadata(cached, cleanId)) {
     setMatchMemCache(cleanId, cached);
-    return cached;
+    return { ...cached, metadataSource: 'local' };
   }
 
   if (cacheOnly) {
@@ -548,36 +569,41 @@ export async function fetchMatchMetadata(matchId, { allowSteam = false, cacheOnl
   const query = allowSteam ? '' : '?disable_steam=true';
   let data;
   try {
-    data = await fetchJson(`${API_BASE}/v1/matches/${cleanId}/metadata${query}`, { timeoutMs: 25_000, signal, retries: allowSteam ? 0 : 1 });
+    data = await fetchJson(`${API_BASE}/v1/matches/${cleanId}/metadata${query}`, { timeoutMs: 25_000, signal, retries: 0 });
   } catch (err) {
-    if (!allowSteam && !err?.isRateLimit && err?.status && err.status >= 400) {
-      const notInS3 = new Error(
-        `Матч #${cleanId} отсутствует в базе S3 Deadlock API — матчи попадают туда только когда кто-то отправляет соли через deadlock-api-ingest (не автоматически). Если хотите вытянуть его напрямую, включите «Разрешить запрос к Steam» в «Дополнительно».`
-      );
-      notInS3.code = 'NOT_IN_S3';
-      notInS3.status = err.status;
-      notInS3.matchId = cleanId;
-      throw notInS3;
+    throwIfAborted(signal);
+    if (err.status === 404) {
+      err.code = 'MATCH_NOT_FOUND';
+      err.message = `Deadlock API не вернул матч #${cleanId} (HTTP 404). Данные могут появиться позже.`;
+    } else if (err.status === 401 || err.status === 403) {
+      err.message = `Доступ к Deadlock API отклонён (HTTP ${err.status}). Проверьте доступ к сервису.`;
+    } else if (err instanceof SyntaxError) {
+      err.code = 'INVALID_METADATA';
+      err.message = 'Deadlock API вернул некорректный JSON.';
+    } else if (err instanceof TypeError) {
+      err.code = 'API_NETWORK_ERROR';
+      err.message = 'Не удалось подключиться к Deadlock API.';
     }
+    err.matchId = cleanId;
+    err.steamRequest = allowSteam;
     throw err;
   }
 
-  if (!data || (!data.match_info && !data.players)) {
-    if (!allowSteam) {
-      const notInS3 = new Error(
-        `Матч #${cleanId} отсутствует в базе S3 Deadlock API (нужен ingest солей через deadlock-api-ingest). Вы можете включить «Разрешить запрос к Steam» в «Дополнительно».`
-      );
-      notInS3.code = 'NOT_IN_S3';
-      notInS3.matchId = cleanId;
-      throw notInS3;
-    }
-    throw new Error(`Пустые метаданные матча ${cleanId}`);
+  if (!validMetadata(data, cleanId)) {
+    throw Object.assign(new Error(`Deadlock API вернул неполные или неверные данные матча #${cleanId}.`),
+      { code: 'INVALID_METADATA', matchId: cleanId });
   }
 
+  await storeFullMetadata(cleanId, data);
+  return { ...data, metadataSource: 'api' };
+}
+
+export async function storeFullMetadata(cleanId, data) {
+  if (!/^\d+$/.test(cleanId) || !validMetadata(data, cleanId)) throw new Error('Неверные данные матча');
+  const cacheFile = path.join(CACHE_DIR, `match_${cleanId}.json`);
   setMatchMemCache(cleanId, data);
   // Compact JSON saves ~30-40% disk space and serialization overhead on 4-8 MB match files
   await writeJsonAtomic(cacheFile, data, { pretty: false });
-  return data;
 }
 
 export async function checkMatchCache(matchId) {
@@ -593,7 +619,7 @@ export async function checkMatchCache(matchId) {
   ensureDataDirs();
   const cacheFile = path.join(CACHE_DIR, `match_${cleanId}.json`);
   const cached = await readJsonSafe(cacheFile, null);
-  if (cached && (cached.match_info || cached.players)) {
+  if (validMetadata(cached, cleanId)) {
     setMatchMemCache(cleanId, cached);
     return { matchId: cleanId, inLocalCache: true, inS3: null, status: 'local' };
   }
@@ -602,13 +628,17 @@ export async function checkMatchCache(matchId) {
     await fetchMatchMetadata(cleanId, { allowSteam: false });
     return { matchId: cleanId, inLocalCache: false, inS3: true, status: 's3' };
   } catch (err) {
-    if (err?.code === 'NOT_IN_S3') {
+    if (err?.code === 'MATCH_NOT_FOUND') {
+      const saltStatus = await fetchMatchSalts(cleanId).then(() => 'available', e => e.saltStatus || 'unknown');
+      const note = saltStatus === 'available' ? 'Соль метаданных доступна. При анализе проверим файл Valve.'
+        : saltStatus === 'missing' ? 'API пока не вернул соль метаданных.' : 'Проверить соль не удалось.';
       return {
         matchId: cleanId,
         inLocalCache: false,
-        inS3: false,
-        status: 'not_in_s3',
-        message: err.message,
+        inS3: null,
+        status: 'not_found',
+        saltStatus,
+        message: `${err.message} ${note}`,
       };
     }
     throw err;
@@ -1079,7 +1109,7 @@ export function findMatchesInVodWindow(history, vodStartUtcS, vodDurationS) {
     return [];
   }
   const vodEndUtcS = vodStartUtcS + (Number(vodDurationS) || 0);
-  const windowStart = vodStartUtcS - 40 * 60;
+  const windowStart = vodStartUtcS - 2 * 60;
   const windowEnd = vodEndUtcS + 5 * 60;
 
   return history
@@ -1087,8 +1117,12 @@ export function findMatchesInVodWindow(history, vodStartUtcS, vodDurationS) {
       const start = Number(m.start_time ?? m.startTime ?? 0);
       if (!Number.isFinite(start) || start <= 0) return false;
       const duration = Number(m.match_duration_s ?? m.duration_s ?? 0) || 0;
-      const end = start + duration;
-      return start >= windowStart && start <= windowEnd || (end >= vodStartUtcS && start <= vodEndUtcS);
+      if (duration > 0) {
+        const end = start + duration;
+        return end >= windowStart && start <= windowEnd;
+      }
+      // Without duration metadata, keep matches that may have started shortly before the VOD.
+      return start >= vodStartUtcS - 40 * 60 && start <= windowEnd;
     })
     .sort((a, b) => Number(a.start_time ?? 0) - Number(b.start_time ?? 0));
 }

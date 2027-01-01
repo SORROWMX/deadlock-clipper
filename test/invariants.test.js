@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ROOT } from '../src/ffprobe.js';
-import { mergeKillsIntoClips, resolveOffsetFromTable } from '../src/deadlock-api.js';
+import { mergeKillsIntoClips, resolveOffsetFromTable, findMatchesInVodWindow } from '../src/deadlock-api.js';
 import { computePreviewCacheKey, generateThumbnail, clearDirCache, pinCacheFile } from '../src/exporter.js';
 import { createPreviewQueue } from '../src/preview-queue.js';
 import { createTaskLimiter } from '../src/analysis-pool.js';
@@ -325,4 +325,21 @@ test('generateThumbnail normalizes remote fetch AbortError to JOB_CANCELLED', as
     }),
     { code: 'JOB_CANCELLED' }
   );
+});
+
+test('findMatchesInVodWindow excludes matches that finished before the VOD started', () => {
+  const vodStart = 1_798_757_658;
+  const vodDur = 9_581;
+  const history = [
+    // Ended 816s before the stream began (real case: Viscous #164132818)
+    { match_id: 164132818, start_time: vodStart - 1478, match_duration_s: 662 },
+    // Started 20 min before the stream, overlapped 10 min into the stream
+    { match_id: 2, start_time: vodStart - 1200, match_duration_s: 1800 },
+    // Fully inside the stream
+    { match_id: 164190833, start_time: vodStart + 7526, match_duration_s: 1807 },
+    // Missing duration metadata, started 30 min before VOD
+    { match_id: 4, start_time: vodStart - 1800, match_duration_s: 0 },
+  ];
+  const ids = findMatchesInVodWindow(history, vodStart, vodDur).map(m => m.match_id);
+  assert.deepEqual(ids, [4, 2, 164190833]);
 });

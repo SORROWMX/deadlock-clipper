@@ -207,7 +207,7 @@ if (-not (Test-Path $accountsFile)) {
 
 $settingsFile = Join-Path $DataDir "settings.json"
 if (-not (Test-Path $settingsFile)) {
-    $defaultSettings = "{`n  `"deadlockApiKey`": `"`",`n  `"segmentCacheMaxMb`": 1536`n}`n"
+    $defaultSettings = "{`n  `"segmentCacheMaxMb`": 1536`n}`n"
     [System.IO.File]::WriteAllText($settingsFile, $defaultSettings, [System.Text.UTF8Encoding]::new($false))
     Write-Host "[OK] Создан чистый data\settings.json"
 }

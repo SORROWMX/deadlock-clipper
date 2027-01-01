@@ -964,15 +964,16 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
-  padding: 0 9px;
+  min-height: 26px;
+  padding: 4px 9px;
   border-radius: var(--radius-sm);
   font-size: 12px;
   font-weight: 600;
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
   color: var(--text-2);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .match-cache-pill.is-ok {
@@ -1534,6 +1535,15 @@ body.is-clip-mode #recalcTimingsBtn {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-3);
+}
+
+.match-tab-source {
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
 }
 
 .match-tab-count {
@@ -3035,13 +3045,13 @@ body.is-clip-mode #recalcTimingsBtn {
   color: var(--text-3);
 }
 
-.settings-key-row {
+.settings-limit-row {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.settings-key-row .input {
+.settings-limit-row .input {
   flex: 1 1 auto;
   min-width: 0;
 }

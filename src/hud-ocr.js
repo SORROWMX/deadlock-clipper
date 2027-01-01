@@ -24,6 +24,15 @@ const RAW_DIGIT_TEMPLATES = {
   '9': { w: 4, p: [0.230, 1.123, 0.857, 0.968, 0.664, 0.829, 0.000, 0.792, 0.225, 0.920, 0.914, 1.080, 0.000, 0.032, 0.898, 0.679, 0.000, 0.813, 0.642, 0.021] },
 };
 
+// Secondary right-aligned '1' glyph (common under 720p H.264 chroma alignment next to ':').
+const EXTRA_DIGIT_TEMPLATES = [
+  {
+    digit: '1',
+    w: 3,
+    p: [0.30, 0.90, 0.90, 0.15, 0.65, 0.95, 0.00, 0.15, 0.90, 0.00, 0.15, 0.90, 0.00, 0.15, 0.85],
+  },
+];
+
 const GLYPH_H = 5;
 const STRIP_W = 54; // x = 1222..1276 in 1280x720 (extra left margin for 8-10 digit IDs)
 const STRIP_H = 11; // y = 697..707 in 1280x720 (allows dy = -1..+1 vertical search)
@@ -32,8 +41,7 @@ const CROP_REF_H = 720;
 const CROP_X0 = 1222;
 const CROP_Y0 = 697;
 
-// Precompute zero-mean unit-norm vectors for fast illumination-invariant NCC
-const DIGIT_TEMPLATES = Object.entries(RAW_DIGIT_TEMPLATES).map(([digit, { w, p }]) => {
+function compileTemplate(digit, w, p) {
   const n = p.length;
   let sum = 0;
   for (let i = 0; i < n; i++) sum += p[i];
@@ -46,7 +54,34 @@ const DIGIT_TEMPLATES = Object.entries(RAW_DIGIT_TEMPLATES).map(([digit, { w, p 
     normSq += v * v;
   }
   return { digit, w, vec, norm: Math.sqrt(normSq) || 1 };
-});
+}
+
+const SUBPIXEL_SHIFTS = [-0.25, 0.25];
+
+function shiftTemplateX(p, w, dx) {
+  const out = new Array(p.length);
+  for (let y = 0; y < GLYPH_H; y++) {
+    for (let x = 0; x < w; x++) {
+      const sx = x - dx;
+      const x0 = Math.floor(sx);
+      const t = sx - x0;
+      const v0 = (x0 >= 0 && x0 < w) ? p[y * w + x0] : 0;
+      const v1 = (x0 + 1 >= 0 && x0 + 1 < w) ? p[y * w + x0 + 1] : 0;
+      out[y * w + x] = v0 * (1 - t) + v1 * t;
+    }
+  }
+  return out;
+}
+
+// Precompute zero-mean unit-norm vectors (with ±0.25px horizontal phase variants)
+// for fast illumination- and subpixel-phase-invariant NCC at 720p H.264.
+const DIGIT_TEMPLATES = [
+  ...Object.entries(RAW_DIGIT_TEMPLATES).map(([digit, { w, p }]) => ({ digit, w, p })),
+  ...EXTRA_DIGIT_TEMPLATES,
+].flatMap(({ digit, w, p }) => [
+  compileTemplate(digit, w, p),
+  ...SUBPIXEL_SHIFTS.map((dx) => compileTemplate(digit, w, shiftTemplateX(p, w, dx))),
+]);
 
 function extractNormalizedRow(grayBuf, w, h, rowTop) {
   const bg = [];
@@ -150,9 +185,9 @@ function decodeRow(row, { minDigits = 9, maxDigits = 10, minAvgScore = 0.64 } = 
         for (let px = pMin; px <= pMax; px++) {
           const prev = dp[c - 1][px];
           if (!prev) continue;
-          // Small kerning preference: 0px or 1px gap is ideal; 2px slightly penalized
-          const gap = x0 - px;
-          const gapPen = c === 1 ? 0 : gap === 1 ? 0 : gap === 0 ? 0.03 : 0.14;
+        // Small kerning preference: 1px gap is ideal; allow 2px cleanly so '6'/'8' after narrow '1' aren't crushed
+        const gap = x0 - px;
+        const gapPen = c === 1 ? 0 : gap === 1 ? 0 : gap === 0 ? 0.08 : 0.06;
           const cand = prev.score - gapPen;
           if (cand > bestPrevScore) {
             bestPrevScore = cand;
@@ -213,6 +248,26 @@ function decodeRow(row, { minDigits = 9, maxDigits = 10, minAvgScore = 0.64 } = 
     minDigitScore: Math.round(Math.min(...scores) * 1000) / 1000,
     contrast: Math.round(row.contrast),
   };
+}
+
+/**
+ * Pixel-wise temporal median across raw 54x11 grayscale frames from the same segment.
+ * Sharpens static HUD match ID digits against moving backgrounds and H.264 noise.
+ */
+export function temporalMedianFrame(frames) {
+  const frameBytes = STRIP_W * STRIP_H;
+  const valid = (Array.isArray(frames) ? frames : []).filter((f) => f && f.length === frameBytes);
+  if (valid.length === 0) return null;
+  if (valid.length === 1) return valid[0];
+  const out = Buffer.alloc(frameBytes);
+  const vals = new Uint8Array(valid.length);
+  const mid = Math.floor(valid.length / 2);
+  for (let i = 0; i < frameBytes; i++) {
+    for (let f = 0; f < valid.length; f++) vals[f] = valid[f][i];
+    vals.sort();
+    out[i] = vals[mid];
+  }
+  return out;
 }
 
 /**
@@ -435,8 +490,53 @@ function buildConsensusMatches(readings) {
     }
   }
 
-  return [...byId.values()].sort((a, b) => a.firstVodS - b.firstVodS);
+  // Reconcile single-digit leading glyph confusions (e.g. ':' next to '1' read as '3')
+  // against the dominant leading digit of high-confidence matches in the same VOD (no hardcoded IDs).
+  const deduped = [...byId.values()].sort((a, b) => a.firstVodS - b.firstVodS);
+  if (deduped.length >= 2) {
+    const leadVotes = new Map();
+    for (const r of deduped) {
+      if (r.matchId.length >= 9) {
+        const ch = r.matchId[0];
+        leadVotes.set(ch, (leadVotes.get(ch) || 0) + r.count * r.avgConfidence);
+      }
+    }
+    let dominantLead = null;
+    let dominantWeight = 0;
+    let totalWeight = 0;
+    for (const [ch, w] of leadVotes.entries()) {
+      totalWeight += w;
+      if (w > dominantWeight) {
+        dominantWeight = w;
+        dominantLead = ch;
+      }
+    }
+    if (dominantLead && dominantWeight >= totalWeight * 0.6) {
+      const reconciled = new Map();
+      for (const r of deduped) {
+        const fixedId = (r.matchId[0] === '3' && dominantLead === '1' && r.matchId.length >= 9)
+          ? dominantLead + r.matchId.slice(1)
+          : r.matchId;
+        const prev = reconciled.get(fixedId);
+        if (!prev) {
+          reconciled.set(fixedId, { ...r, matchId: fixedId });
+        } else {
+          prev.count += r.count;
+          prev.exactCount += r.exactCount;
+          prev.firstVodS = Math.min(prev.firstVodS, r.firstVodS);
+          prev.lastVodS = Math.max(prev.lastVodS, r.lastVodS);
+          prev.avgConfidence = Math.round(((prev.avgConfidence + r.avgConfidence) / 2) * 1000) / 1000;
+          prev.maxMinDigit = Math.max(prev.maxMinDigit, r.maxMinDigit);
+        }
+      }
+      return [...reconciled.values()].sort((a, b) => a.firstVodS - b.firstVodS);
+    }
+  }
+
+  return deduped;
 }
+
+export { buildConsensusMatches };
 
 /**
  * Read up to 3 frames inside ONE already-downloaded 10s Twitch .ts segment
@@ -475,11 +575,21 @@ async function readFramesFromSegment(videoPath, timeS, { width = 1280, height = 
       return [];
     }
     const count = Math.floor(buf.length / frameBytes);
+    const frames = [];
     const out = [];
     for (let i = 0; i < count; i++) {
       const slice = buf.subarray(i * frameBytes, (i + 1) * frameBytes);
+      frames.push(slice);
       const decoded = decodeMatchIdBuffer(slice);
       if (decoded) out.push({ ...decoded, vodS: Math.round((timeS + i * 2) * 10) / 10 });
+    }
+    // Add pixel-wise temporal median frame to sharpen static digits over moving backgrounds & H.264 noise
+    if (frames.length >= 3) {
+      const denoised = temporalMedianFrame(frames);
+      const medDecoded = decodeMatchIdBuffer(denoised);
+      if (medDecoded) {
+        out.push({ ...medDecoded, contrast: Math.round(medDecoded.contrast * 1.25), vodS: Math.round(timeS * 10) / 10 });
+      }
     }
     return out;
   } catch (err) {

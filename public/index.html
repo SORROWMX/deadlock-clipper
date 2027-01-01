@@ -27,7 +27,7 @@
           <span class="status-dot" id="ffmpegDot"></span>
           <span class="status-text" id="ffmpegStatusText">Проверка FFmpeg…</span>
         </div>
-        <button type="button" class="btn btn-secondary btn-header-settings" id="settingsBtn" title="Настройки API-ключа и локального кэша">
+        <button type="button" class="btn btn-secondary btn-header-settings" id="settingsBtn" title="Настройки локального кэша">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
@@ -176,7 +176,7 @@
                 <input type="checkbox" id="allowSteamToggle" />
                 <span class="advanced-check-text">
                   <span class="advanced-check-title">Разрешить запрос к Steam</span>
-                  <span class="advanced-check-warn">если матча нет в S3, лимит 2/час</span>
+                  <span class="advanced-check-warn">До 2 запросов к Steam в час с одного IP</span>
                 </span>
               </label>
 
@@ -191,8 +191,8 @@
               <label class="advanced-checkbox" for="forceRefetchToggle">
                 <input type="checkbox" id="forceRefetchToggle" />
                 <span class="advanced-check-text">
-                  <span class="advanced-check-title">Перепроверить API (force_refetch)</span>
-                  <span class="advanced-check-warn">тратит лимит Steam</span>
+                  <span class="advanced-check-title">Обновить историю из Steam</span>
+                  <span class="advanced-check-warn">1 запрос в час с одного IP</span>
                 </span>
               </label>
             </div>
@@ -882,34 +882,13 @@
       </div>
 
       <div class="settings-modal-body">
-        <!-- Section 1: Deadlock API key -->
-        <section class="settings-section">
-          <div class="settings-section-head">
-            <h3 class="settings-section-title">Deadlock API ключ</h3>
-            <span class="match-cache-pill" id="apiKeyStatusPill">Не задан</span>
-          </div>
-          <div class="settings-key-row">
-            <input
-              type="password"
-              id="settingsApiKeyInput"
-              class="input input-mono"
-              placeholder="Оставьте пустым или вставьте ключ"
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <button type="button" class="btn btn-primary" id="saveApiKeyBtn">Сохранить ключ</button>
-            <button type="button" class="btn btn-ghost-danger" id="clearApiKeyBtn" disabled>Удалить</button>
-          </div>
-          <p class="field-hint">Лимит Steam metadata: 2/ч → 20/ч</p>
-        </section>
-
-        <!-- Section 2: Twitch segment disk cache limit -->
+        <!-- Section 1: Twitch segment disk cache limit -->
         <section class="settings-section">
           <div class="settings-section-head">
             <h3 class="settings-section-title">Дисковый кэш сегментов Twitch</h3>
             <span class="settings-section-sub mono">128–10240 МБ</span>
           </div>
-          <div class="settings-key-row">
+          <div class="settings-limit-row">
             <input
               type="number"
               id="settingsCacheLimitInput"
@@ -925,7 +904,7 @@
           <p class="field-hint">Ускоряет повторное превью и экспорт</p>
         </section>
 
-        <!-- Section 3: Local cache stats & selective clear -->
+        <!-- Section 2: Local cache stats & selective clear -->
         <section class="settings-section">
           <div class="settings-section-head">
             <h3 class="settings-section-title">Локальный кэш</h3>

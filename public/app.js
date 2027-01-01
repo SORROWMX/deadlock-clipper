@@ -29,6 +29,7 @@ const STAGE_LABELS = {
   detect: 'Автопоиск игрока',
   matches: 'Загрузка матчей',
   match: 'Анализ',
+  fetch_match: 'Матч',
   calibrate: 'Калибровка',
   thumbs: 'Превью',
   export: 'Экспорт',
@@ -300,10 +301,6 @@ const els = {
 
   // Settings & Cache modal
   settingsModal: $('settingsModal'),
-  apiKeyStatusPill: $('apiKeyStatusPill'),
-  settingsApiKeyInput: $('settingsApiKeyInput'),
-  saveApiKeyBtn: $('saveApiKeyBtn'),
-  clearApiKeyBtn: $('clearApiKeyBtn'),
   settingsCacheLimitInput: $('settingsCacheLimitInput'),
   saveCacheLimitBtn: $('saveCacheLimitBtn'),
   cacheTotalLabel: $('cacheTotalLabel'),
@@ -795,20 +792,6 @@ function disarmClearButton() {
 }
 
 function renderSettingsUI(s) {
-  const src = s.apiKeySource || 'none';
-  if (s.hasApiKey) {
-    const label =
-      src === 'env'
-        ? `Из env${s.apiKeyMasked ? ` · ${s.apiKeyMasked}` : ''}`
-        : `Задан${s.apiKeyMasked ? ` · ${s.apiKeyMasked}` : ''}`;
-    els.apiKeyStatusPill.textContent = label;
-    els.apiKeyStatusPill.className = 'match-cache-pill is-ok';
-    els.clearApiKeyBtn.disabled = src !== 'settings';
-  } else {
-    els.apiKeyStatusPill.textContent = 'Не задан';
-    els.apiKeyStatusPill.className = 'match-cache-pill';
-    els.clearApiKeyBtn.disabled = true;
-  }
   if (typeof s.segmentCacheMaxMb === 'number') {
     els.settingsCacheLimitInput.value = String(s.segmentCacheMaxMb);
   }
@@ -871,7 +854,6 @@ function renderCacheStats(stats) {
 
 async function openSettingsModal() {
   disarmClearButton();
-  els.settingsApiKeyInput.value = '';
   openModal('settingsModal');
   els.settingsModalFootInfo.textContent = state.health?.buildId
     ? `build: ${state.health.buildId}`
@@ -895,43 +877,6 @@ async function loadCacheStatsData() {
   } catch (err) {
     renderCacheStats(null);
     showToast(`Ошибка статистики кэша: ${err.message}`, 'err');
-  }
-}
-
-async function handleSaveApiKey() {
-  const key = els.settingsApiKeyInput.value.trim();
-  if (!key) {
-    showToast('Вставьте API-ключ для сохранения', 'warn');
-    els.settingsApiKeyInput.focus();
-    return;
-  }
-  els.saveApiKeyBtn.disabled = true;
-  try {
-    const data = await apiFetch('/api/settings', {
-      method: 'POST',
-      body: JSON.stringify({ deadlockApiKey: key }),
-    });
-    els.settingsApiKeyInput.value = '';
-    renderSettingsUI(data);
-    showToast('API-ключ сохранён', 'ok');
-  } catch (err) {
-    showToast(`Ошибка сохранения ключа: ${err.message}`, 'err');
-  } finally {
-    els.saveApiKeyBtn.disabled = false;
-  }
-}
-
-async function handleClearApiKey() {
-  els.clearApiKeyBtn.disabled = true;
-  try {
-    const data = await apiFetch('/api/settings', {
-      method: 'POST',
-      body: JSON.stringify({ clearApiKey: true }),
-    });
-    renderSettingsUI(data);
-    showToast('API-ключ удалён', 'info');
-  } catch (err) {
-    showToast(`Ошибка удаления ключа: ${err.message}`, 'err');
   }
 }
 
@@ -1093,9 +1038,9 @@ async function handleCheckMatchCache() {
     if (data.status === 'local' || data.inLocalCache) {
       setMatchCacheStatus('В локальном кэше', 'ok');
     } else if (data.status === 's3' || data.inS3 === true) {
-      setMatchCacheStatus('Есть в кэше S3', 'ok');
+      setMatchCacheStatus('Данные доступны в Deadlock API', 'ok');
     } else {
-      setMatchCacheStatus('Нет в базе S3 (нужен ingest солей)', 'warn');
+      setMatchCacheStatus(data.message || 'Данные матча пока недоступны', 'warn');
     }
   } catch (err) {
     setMatchCacheStatus(err.message || 'Ошибка проверки', 'err');
@@ -1124,14 +1069,10 @@ function showApiBanner({
   els.apiBanner.hidden = false;
 }
 
-function isNotInS3Error(msg, code) {
-  return code === 'NOT_IN_S3' || /не проиндексирован|кэше\s*S3|NOT_IN_S3/i.test(String(msg || ''));
-}
-
-function showNotInS3Banner(msg) {
+function showMissingMatchBanner(msg) {
   showApiBanner({
     kind: 'warn',
-    title: 'Матч ещё не в кэше S3',
+    title: 'Данные матча пока недоступны',
     message: msg,
     showMatchHint: false,
     showAllowSteamBtn: true,
@@ -1467,8 +1408,8 @@ function attachAnalyzeJob(jobId) {
       keepPartial();
       const msg = data?.message || 'Ошибка анализа';
       showProgress({ stage: 'error', percent: 100, message: msg, status: 'error' });
-      if (isNotInS3Error(msg, data?.code)) {
-        showNotInS3Banner(msg);
+      if (data?.code === 'MATCH_NOT_FOUND') {
+        showMissingMatchBanner(msg);
       } else if (/429|лимит|quota|next_request_in/i.test(msg)) {
         showRateLimitBanner(msg);
       } else {
@@ -1717,8 +1658,8 @@ async function startAnalyze({ overrideAllowSteam = false } = {}) {
       message: err.message,
       status: 'error',
     });
-    if (isNotInS3Error(err.message, err.code)) {
-      showNotInS3Banner(err.message);
+    if (err.code === 'MATCH_NOT_FOUND') {
+      showMissingMatchBanner(err.message);
     } else if (/429|лимит|quota|next_request_in/i.test(err.message)) {
       showRateLimitBanner(err.message);
     } else {
@@ -1837,7 +1778,7 @@ function applyAnalysis(result, jobId = null, matchIndex = null) {
     if (result.warning) {
       showApiBanner({
         kind: 'warn',
-        title: result.usedCache ? 'Использованы данные из кэша:' : 'Предупреждение:',
+        title: 'Предупреждение',
         message: result.warning,
         showMatchHint: false,
       });
@@ -1955,6 +1896,24 @@ function renderVodMeta(r) {
 }
 
 // Match Tabs
+const matchSources = new Map([
+  ['local', ['Кэш', 'Локальный кэш']],
+  ['api', ['API', 'Deadlock API']],
+  ['salts', ['Соли', 'Файл матча по соли']],
+  ['clickhouse', ['ClickHouse', 'ClickHouse']],
+]);
+const saltLabels = new Map([
+  ['available', 'Соли доступны'],
+  ['missing', 'Соли не найдены'],
+  ['unknown', 'Наличие солей не подтверждено'],
+]);
+
+function matchSourceInfo(match) {
+  const [label, source] = matchSources.get(match.metadataSource) || [];
+  const details = [source, saltLabels.get(match.saltStatus)].filter(Boolean).join(' · ');
+  return { label, details };
+}
+
 function renderMatchTabs() {
   const allActive = state.activeMatchId === 'all';
   let html = `
@@ -1980,12 +1939,14 @@ function renderMatchTabs() {
     }
     const hero = m.heroName || `Hero #${m.heroId ?? '?'}`;
     const kda = `${m.kills ?? 0}/${m.deaths ?? 0}/${m.assists ?? 0}`;
+    const { label, details } = matchSourceInfo(m);
 
     html += `
-      <button type="button" class="match-tab ${isActive ? 'is-active' : ''}" data-match="${escapeHtml(idStr)}" role="tab" aria-selected="${isActive}">
+      <button type="button" class="match-tab ${isActive ? 'is-active' : ''}" data-match="${escapeHtml(idStr)}" role="tab" aria-selected="${isActive}" ${details ? `title="${details}" aria-description="${details}"` : ''}>
         <span class="match-tab-title">${escapeHtml(hero)}</span>
         <span class="match-tab-kda">${kda}</span>
         <span class="match-tab-id">#${escapeHtml(idStr)}</span>
+        ${label ? `<span class="match-tab-source">${label}</span>` : ''}
         <span class="match-tab-count">${count}</span>
       </button>
     `;
@@ -2940,7 +2901,8 @@ function renderRosterModal() {
   if (!match) return;
 
   state.roster.matchId = String(match.matchId);
-  els.rosterMatchSubtitle.textContent = `#${match.matchId} · ${match.heroName || ''}`;
+  els.rosterMatchSubtitle.textContent = [`#${match.matchId}`, match.heroName, matchSourceInfo(match).details]
+    .filter(Boolean).join(' · ');
 
   if (withRoster.length > 1) {
     els.rosterMatchBar.hidden = false;
@@ -3016,7 +2978,12 @@ async function handleSwitchPlayer(accountId) {
     if (!updatedMatch) throw new Error('Пустой ответ сервера');
 
     const idx = state.matches.findIndex((m) => String(m.matchId) === String(match.matchId));
-    if (idx >= 0) state.matches[idx] = { ...updatedMatch, clips: [] };
+    if (idx >= 0) state.matches[idx] = {
+      ...updatedMatch,
+      metadataSource: match.metadataSource ?? updatedMatch.metadataSource,
+      saltStatus: updatedMatch.saltStatus ?? match.saltStatus,
+      clips: [],
+    };
 
     // Rebuild clips for that match only
     const otherClips = state.clips.filter((c) => String(c.matchId) !== String(match.matchId));
@@ -4469,8 +4436,6 @@ function bindEvents() {
   els.settingsBtn.addEventListener('click', openSettingsModal);
   els.staleCheckBtn.addEventListener('click', checkServerStaleness);
   els.cancelJobBtn.addEventListener('click', cancelActiveJob);
-  els.saveApiKeyBtn.addEventListener('click', handleSaveApiKey);
-  els.clearApiKeyBtn.addEventListener('click', handleClearApiKey);
   els.saveCacheLimitBtn.addEventListener('click', handleSaveCacheLimit);
   els.refreshCacheStatsBtn.addEventListener('click', loadCacheStatsData);
   els.clearAllCacheBtn.addEventListener('click', () => handleClearCacheClick(els.clearAllCacheBtn));

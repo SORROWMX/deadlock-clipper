@@ -13,7 +13,7 @@ import {
   getHeroMap,
   getHeroName,
   fetchMatchHistoryInfo,
-  fetchMatchMetadata,
+  matchRetryDelay,
   getMatchInfo,
   extractKillsForPlayer,
   extractAllPlayerKills,
@@ -28,8 +28,11 @@ import {
   fetchSegmentForWindow,
 } from './twitch-vod.js';
 import { scanMatchIdsInVod } from './hud-ocr.js';
+import { createMatchLoader } from './match-loader.js';
+import { measureGameClock, locateClockEvent, bracketClockEvent } from './game-clock.js';
 
-const DEFAULT_PRE_MATCH_ESTIMATE_S = 55;
+// Bound fallback decoding work only. This value never shifts a clip.
+const MAX_BADGE_SEARCH_S = 180;
 
 // HUD size follows frame height. Keep the samples centered even on wide VODs.
 function hudCrop(widthRatio, heightRatio, top) {
@@ -384,7 +387,7 @@ export async function calibrateMatchOffset(
   vodStartUtcS,
   {
     vodDurationS = Infinity,
-    preMatchEstimateS = DEFAULT_PRE_MATCH_ESTIMATE_S,
+    clockOffsetS = null,
     searchRadiusS = 22,
     maxKills = 5,
     badgeCache = new Map(),
@@ -398,12 +401,13 @@ export async function calibrateMatchOffset(
     && Number.isFinite(matchStartUtcS) && matchStartUtcS > 0;
 
   const rawOffsetS = hasUtc ? matchStartUtcS - vodStartUtcS : 0;
-  const estimatedOffsetS = Math.round((rawOffsetS + preMatchEstimateS) * 10) / 10;
+  const clockVerified = Number.isFinite(clockOffsetS);
+  const estimatedOffsetS = clockVerified ? clockOffsetS : rawOffsetS;
 
   const estimate = {
     offsetS: estimatedOffsetS,
     rawOffsetS,
-    deltaFromStartTimeS: preMatchEstimateS,
+    deltaFromStartTimeS: estimatedOffsetS - rawOffsetS,
     calibrated: false,
     method: hasUtc ? 'api_estimate' : 'missing_utc',
     confidence: 0,
@@ -415,16 +419,15 @@ export async function calibrateMatchOffset(
   // Only accept a visual alignment supported by independent kill badges.
   if (!hasUtc) {
     if (isRemote || kills.length < 2) return estimate;
-    searchRadiusS = Math.max(searchRadiusS, DEFAULT_PRE_MATCH_ESTIMATE_S + 3);
   }
 
   const validKills = kills.filter((k) => {
     const approx = estimatedOffsetS + k.gameTimeS;
-    const margin = hasUtc ? 0 : searchRadiusS;
+    const margin = clockVerified ? 0 : searchRadiusS;
     return approx + margin >= 5 && (!Number.isFinite(vodDurationS) || approx - margin <= vodDurationS - 5);
   });
 
-  if (!validKills.length) return estimate;
+  if (!validKills.length && clockVerified) return estimate;
 
   const sampledKills = pickWellSpacedKills(validKills, maxKills);
 
@@ -444,7 +447,8 @@ export async function calibrateMatchOffset(
       e.start <= w.expectedVodS - 3 && e.end >= w.expectedVodS + 5);
     if (entry) cached.push({ ...w, dense: await entry.pending });
   }
-  const strong = result => result.onsetCalibrated && result.confidence >= 0.9 && result.consistent;
+  const strong = result => result.onsetCalibrated && result.confidence >= 0.9 && result.consistent &&
+    (clockVerified || result.matchedKills > Math.min(kills.length, maxKills) / 2);
   if (hasUtc && cached.length >= 2) {
     const reused = fit(cached);
     if (strong(reused)) return reused;
@@ -480,20 +484,27 @@ export async function calibrateMatchOffset(
   }
   await runWithConcurrency(groups, 4, readGroup);
   let result = fit(windows);
-  // Sparse flashes can fall entirely between the old 1 Hz samples. If the
-  // initial Twitch anchors disagree, try other kills before accepting an estimate.
-  if (isRemote && !result.onsetCalibrated && hasUtc) {
-    const remaining = validKills.filter(k => !sampledKills.includes(k) &&
-      sampledKills.every(s => Math.abs(s.gameTimeS - k.gameTimeS) >= 5));
-    const extra = pickWellSpacedKills(remaining, 4).map(kill => {
-      const expectedVodS = estimatedOffsetS + kill.gameTimeS;
-      const start = Math.max(0, expectedVodS - searchRadiusS);
-      return { kill, expectedVodS, start, end: Math.min(vodDurationS, expectedVodS + searchRadiusS + 4) };
-    });
-    await runWithConcurrency(extra, 2, w => readGroup({ ...w, items: [w] }));
-    windows.push(...extra);
-    windows.sort((a, b) => a.expectedVodS - b.expectedVodS);
-    result = fit(windows);
+  // UTC gives a search origin, never proof of the game clock. Scan forward
+  // in overlapping chunks small enough for Twitch's segment limit.
+  if (!clockVerified && kills.length >= 2) {
+    const radius = isRemote ? 24 : 36;
+    const anchors = pickWellSpacedKills(kills, maxKills);
+    const supported = candidate => candidate.onsetCalibrated && candidate.matchedKills > anchors.length / 2;
+    if (supported(result)) return result;
+    for (let from = searchRadiusS; from < MAX_BADGE_SEARCH_S; from += 2 * radius) {
+      throwIfAborted(signal);
+      const center = rawOffsetS + from + radius;
+      const probes = anchors.map(kill => {
+        const expectedVodS = center + kill.gameTimeS;
+        return { kill, expectedVodS, start: Math.max(0, expectedVodS - radius - 1),
+          end: Math.min(vodDurationS, expectedVodS + radius + 4) };
+      }).filter(w => w.end - w.start >= 4);
+      if (probes.length < 2) continue;
+      await runWithConcurrency(probes, 2, w => readGroup({ ...w, items: [w] }));
+      const candidate = fitBadgeWindows(probes, estimate, false, center, radius);
+      if (supported(candidate)) return candidate;
+    }
+    return estimate;
   }
   if (!result.onsetCalibrated && result.calibrated) {
     // At search boundaries a fine probe may start before its coarse window.
@@ -508,11 +519,11 @@ export async function calibrateMatchOffset(
   return result;
 
   function fit(selected) {
-    return fitBadgeWindows(selected, estimate, hasUtc, estimatedOffsetS, searchRadiusS);
+    return fitBadgeWindows(selected, estimate, clockVerified, estimatedOffsetS, searchRadiusS);
   }
 }
 
-function fitBadgeWindows(selected, estimate, hasUtc, estimatedOffsetS, searchRadiusS) {
+function fitBadgeWindows(selected, estimate, clockVerified, estimatedOffsetS, searchRadiusS) {
   const alignment = alignHudOnsets(selected, estimatedOffsetS, searchRadiusS);
   if (alignment) return { ...estimate, ...alignment, deltaFromStartTimeS: alignment.offsetS - estimate.rawOffsetS };
   const coarseWindows = selected.map(w => ({
@@ -533,7 +544,7 @@ function fitBadgeWindows(selected, estimate, hasUtc, estimatedOffsetS, searchRad
   }
 
   // Require meaningful multi-kill visual evidence before overriding the API estimate
-  if (!bestCoarse || ((!hasUtc || nonEmptyWindows.length >= 3) && bestCoarse.hits < 2) || bestCoarse.avgSpike < 0.025) {
+  if (!bestCoarse || ((!clockVerified || nonEmptyWindows.length >= 3) && bestCoarse.hits < 2) || bestCoarse.avgSpike < 0.025) {
     return {
       ...estimate,
       confidence: Math.min(1, (bestCoarse?.avgSpike || 0) / 0.12),
@@ -595,26 +606,26 @@ function fitBadgeWindows(selected, estimate, hasUtc, estimatedOffsetS, searchRad
           break;
         }
       }
-      if (!hasUtc && onsetDeltas.length && w.expectedVodS - firstAnchorS < 5) continue;
+      if (!clockVerified && onsetDeltas.length && w.expectedVodS - firstAnchorS < 5) continue;
       if (!onsetDeltas.length) firstAnchorS = w.expectedVodS;
       onsetDeltas.push(frames[onsetIdx].t - w.expectedVodS);
       weakestSpike = Math.min(weakestSpike, spike);
       spikeSum += spike;
     }
 
-    if (onsetDeltas.length >= (hasUtc ? Math.min(2, selected.length) : 2)) {
+    if (onsetDeltas.length >= (clockVerified ? Math.min(2, selected.length) : 2)) {
       bestFineShift = median(onsetDeltas);
       consistent = weakestSpike >= 0.06 && onsetDeltas.length === selected.length &&
         selected.every((w, i) => !i || w.expectedVodS - selected[i - 1].expectedVodS >= 5) &&
         Math.max(...onsetDeltas) - Math.min(...onsetDeltas) <= 0.15;
-      if (!hasUtc && onsetDeltas.filter(d => Math.abs(d - bestFineShift) <= 1).length < 2) return estimate;
+      if (!clockVerified && onsetDeltas.filter(d => Math.abs(d - bestFineShift) <= 1).length < 2) return estimate;
       bestFineAvg = Math.max(spikeSum / onsetDeltas.length, bestCoarse.avgSpike);
-      bestFineHits = Math.max(onsetDeltas.length, bestCoarse.hits);
+      bestFineHits = onsetDeltas.filter(d => Math.abs(d - bestFineShift) <= 1).length;
       onsetCalibrated = true;
     }
   }
 
-  if (!hasUtc && !onsetCalibrated) return estimate;
+  if (!clockVerified && !onsetCalibrated) return estimate;
   const isOnset = Boolean(onsetCalibrated);
   const finalOffsetS = Math.round((coarseOffsetS + bestFineShift) * 10) / 10;
   return {
@@ -673,8 +684,11 @@ export async function detectPlayerByKillBadge(
     return null;
   }
 
-  const estimatedOffsetS = startTimeUtcS - vodStartUtcS + DEFAULT_PRE_MATCH_ESTIMATE_S;
-  const pauseOffsets = matchPauseTable(info.match_pauses);
+  const pauses = matchPauseTable(info.match_pauses);
+  const clock = await measureGameClock(videoPath, info, vodStartUtcS, pauses,
+    { isRemote, vodId, vodDurationS, signal });
+  const estimatedOffsetS = clock?.base ?? (startTimeUtcS - vodStartUtcS);
+  const pauseOffsets = clock?.table ?? pauses;
   const elapsedEvent = event => ({
     ...event,
     gameTimeS: event.gameTimeS + resolveOffsetFromTable(pauseOffsets, 0, event.gameTimeS),
@@ -1042,6 +1056,16 @@ export async function analyzeVod({
   });
   const histories = new Map();
   let stopDiscovery = false;
+  const { load: loadMetadata, prepare } = createMatchLoader({ allowSteam });
+  async function preloadMatch(id, percent) {
+    const [metadata] = await runAnalysisMatches([id], {
+      signal, allowSteam, retryDelay: matchRetryDelay,
+      onProgress: ({ retrying }) => {
+        if (retrying.length) emit({ stage: 'fetch_match', percent, message: `Повторная проверка матча #${id}…` });
+      },
+    }, (id, _, workerSignal, attempt) => loadMetadata(id, workerSignal, attempt));
+    return metadata;
+  }
   function historyFor(id, refresh = false) {
     throwIfAborted(signal);
     const key = String(id) + ':' + refresh;
@@ -1092,7 +1116,7 @@ export async function analyzeVod({
     if (mapped) {
       if (cleanMatchId) {
         emit({ stage: 'fetch_match', percent: 14, message: `Загрузка метаданных матча ${cleanMatchId}...` });
-        preloadedMetadata = await fetchMatchMetadata(cleanMatchId, { allowSteam: Boolean(allowSteam), signal });
+        preloadedMetadata = await preloadMatch(cleanMatchId, 14);
         const players = Array.isArray(getMatchInfo(preloadedMetadata)?.players)
           ? getMatchInfo(preloadedMetadata).players
           : [];
@@ -1211,17 +1235,25 @@ export async function analyzeVod({
   }
 
   // 3. When matchId is provided (or discovered via HUD OCR) without steamId3: fetch metadata ONCE, check saved accounts first, then visual badge
-  const activeMatchId = cleanMatchId || (!detectedSteamId3 && ocrMatchIds.length > 0 ? ocrMatchIds[0].matchId : '');
+  let activeMatchId = cleanMatchId || (!detectedSteamId3 && ocrMatchIds.length > 0 ? ocrMatchIds[0].matchId : '');
+  const preloadErrors = new Map();
   if ((!detectedSteamId3 || forceAutoDetect) && activeMatchId) {
     if (!preloadedMetadata) {
-      emit({ stage: 'fetch_match', percent: 22, message: `Загрузка метаданных матча ${activeMatchId}...` });
-      try {
-        preloadedMetadata = await fetchMatchMetadata(activeMatchId, { allowSteam: Boolean(allowSteam), signal });
-      } catch (err) {
-        throwIfAborted(signal);
-        if (cleanMatchId) throw err;
-        preloadedMetadata = null;
+      // A missing first OCR reading must not prevent identification via another match.
+      // Never spend a second Steam request on a speculative candidate.
+      const candidates = cleanMatchId || allowSteam ? [activeMatchId] : ocrMatchIds.map(m => m.matchId);
+      for (const id of candidates) {
+        emit({ stage: 'fetch_match', percent: 22, message: `Загрузка метаданных матча ${id}...` });
+        try {
+          preloadedMetadata = await preloadMatch(id, 22);
+          activeMatchId = id;
+          break;
+        } catch (err) {
+          if (err.matchId !== id || cleanMatchId || allowSteam) throw err;
+          preloadErrors.set(id, err);
+        }
       }
+      if (!preloadedMetadata) throw preloadErrors.values().next().value;
     }
 
     if (preloadedMetadata && !detectedSteamId3 && !forceAutoDetect) {
@@ -1243,7 +1275,7 @@ export async function analyzeVod({
     if (preloadedMetadata && (!detectedSteamId3 || forceAutoDetect)) {
       const players = getMatchInfo(preloadedMetadata)?.players || [];
       const visual = await cachedVisual('player:' + activeMatchId,
-        [getMatchInfo(preloadedMetadata)?.start_time, getMatchInfo(preloadedMetadata)?.match_pauses,
+        ['game-clock-v2', getMatchInfo(preloadedMetadata)?.start_time, getMatchInfo(preloadedMetadata)?.match_pauses,
           players.map(p => [p.account_id, p.hero_id, p.death_details])],
         value => Boolean(value?.accountId && players.some(p => String(p.account_id) === String(value.accountId))),
         () => detectPlayerByKillBadge(ffmpegInputPath, preloadedMetadata, vodStartUtcS, {
@@ -1342,6 +1374,8 @@ export async function analyzeVod({
 
   const totalMatches = matchIds.length;
   const matchWarnings = new Array(totalMatches);
+  const metadataErrors = new Map();
+  let missingAlignment = false;
   const makeResult = matches => ({
     sourceType, twitchMeta, usedCache,
     warning: [...warnings, ...matchWarnings.filter(Boolean)].join(' ') || null,
@@ -1360,19 +1394,21 @@ export async function analyzeVod({
     matches,
   });
 
-  const reportMatches = ({ active, completed, total }) => {
+  const reportMatches = ({ active, completed, total, retrying }) => {
     const labels = active.map(index => `№${index + 1} (${matchIds[index]})`);
     emit({
       stage: 'match',
       percent: 40 + Math.round(completed / total * 55),
       current: completed,
       total,
-      message: labels.length > 1 ? `Параллельный анализ матчей ${labels.join(' и ')}`
+      message: retrying.length ? active.map((index, pos) =>
+        (retrying.includes(index) ? 'Повторная проверка ' : 'Анализ ') + labels[pos]).join(' · ')
+        : labels.length > 1 ? `Параллельный анализ матчей ${labels.join(' и ')}`
         : labels.length ? `Анализ матча ${labels[0]}`
         : completed === total ? 'Все матчи обработаны' : 'Подготовка следующего матча…',
     });
   };
-  const analyzeMatch = async (mId, i, signal) => {
+  const analyzeMatch = async (mId, i, signal, attempt) => {
     throwIfAborted(signal);
 
     let metadata;
@@ -1382,12 +1418,14 @@ export async function analyzeVod({
       metadata = preloadedMetadata;
     } else {
       try {
-        metadata = await fetchMatchMetadata(mId, { allowSteam: Boolean(allowSteam), signal });
+        if (preloadErrors.has(mId)) throw preloadErrors.get(mId);
+        metadata = await loadMetadata(mId, signal, attempt);
       } catch (err) {
-        if (err?.code === 'NOT_IN_S3' && !cleanMatchId) {
-          // Only warn for confirmed match-history IDs; silently drop OCR glare guesses not in S3
-          if (!ocrOnlyIds.has(mId)) {
-            matchWarnings[i] = `Матч #${mId} пропущен: ещё не проиндексирован в кэше S3.`;
+        if (err.matchId === mId && !cleanMatchId && (preloadErrors.has(mId) || matchRetryDelay(err, attempt) === null)) {
+          metadataErrors.set(i, err);
+          const reading = ocrMatchIds.find(m => m.matchId === mId);
+          if (err.status !== 404 || !ocrOnlyIds.has(mId) || (reading?.exactCount >= 2 && reading.lastVodS - reading.firstVodS > 10)) {
+            matchWarnings[i] = err.status === 404 ? err.message : `Матч #${mId} пропущен. ${err.message}`;
           }
           return null;
         }
@@ -1398,29 +1436,114 @@ export async function analyzeVod({
     const info = getMatchInfo(metadata);
     const { player, kills } = extractKillsForPlayer(metadata, detectedSteamId3, heroMap);
     if (!player) return null;
+    if (metadata.metadataSource === 'clickhouse') {
+      matchWarnings[i] = `Матч #${mId} получен из ClickHouse. История пауз недоступна, синхронизация выполнена по видео.`;
+    }
 
     const startTimeUtcS = Number(info.start_time || 0);
+    const fromBatch = metadata.metadataSource === 'clickhouse';
     const timing = await cachedVisual(
       'timing:' + mId + ':' + detectedSteamId3,
-      [startTimeUtcS, kills, player.death_details, info.match_pauses],
-      result => result?.calibration?.calibrated && Number.isFinite(result.calibration.offsetS) &&
+      [fromBatch ? 'batch-clock-v3' : 'game-clock-v2', startTimeUtcS, info.duration_s, kills, player.death_details, info.match_pauses],
+      result => result?.calibration?.calibrated &&
+        (result.calibration.clockSamples >= 2 || result.calibration.onsetCalibrated) &&
+        Number.isFinite(result.calibration.offsetS) &&
         Array.isArray(result.offsetTable) && result.offsetTable.length > 0 &&
         result.offsetTable.every(row => Number.isFinite(row?.offsetS) && Number.isFinite(row?.fromGameTimeS)) &&
-        Array.isArray(result.killsWithOffsets) && result.killsWithOffsets.every(k =>
+        Array.isArray(result.killsWithOffsets) && (!fromBatch || result.killsWithOffsets.length === kills.length) &&
+        result.killsWithOffsets.every(k =>
           Number.isFinite(k?.gameTimeS) && Number.isFinite(k?.resolvedOffsetS)),
       async () => {
         const options = { vodDurationS: video.durationS, isRemote: isTwitch, vodId: twitchVodId, signal };
         // The game clock freezes during a pause, while VOD time keeps moving.
         // Fit the base offset in elapsed time, preserving original game times for the UI.
-        const pauses = matchPauseTable(info.match_pauses);
+        const apiPauses = matchPauseTable(info.match_pauses);
+        const samples = [];
+        const clock = kills.length && await measureGameClock(ffmpegInputPath, info, vodStartUtcS,
+          apiPauses ?? matchPauseTable([]), options, samples);
+        if (fromBatch && samples.length >= 2 && kills.length) {
+          async function checkBadge(kill, offset) {
+            const target = kill.gameTimeS + offset;
+            if (target < 0 || target >= video.durationS) return null;
+            const frames = await denseBadgeWindow(ffmpegInputPath, Math.max(0, target - 3),
+              Math.min(video.durationS, target + 4), { ...options, badgeCache });
+            const hits = wideHudOnsets(frames).filter(t => Math.abs(t - target) <= 2.5);
+            const precise = hits.length === 1 && !kills.some(other =>
+              other !== kill && Math.abs(other.gameTimeS - kill.gameTimeS) <= 5);
+            return { ...kill, clockOffset: Math.round(offset * 10) / 10, precise,
+              resolvedOffsetS: Math.round((precise ? hits[0] - kill.gameTimeS : offset) * 10) / 10 };
+          }
+          const located = await runWithConcurrency(kills, 2, async kill => {
+            const offset = await locateClockEvent(ffmpegInputPath, kill.gameTimeS, samples, options);
+            return offset == null ? null : checkBadge(kill, offset);
+          });
+          // A misread minute can remain consistent over several frames. Check
+          // suspect or missing readings against nearby independent events.
+          const anchors = located.filter(k => k?.precise);
+          const recovered = await runWithConcurrency(kills, 2, async (kill, index) => {
+            const current = located[index];
+            if (current?.precise) return current;
+            const candidates = [...anchors, ...samples.map(s => ({
+              gameTimeS: s.gameTimeS, clockOffset: s.vodTimeS - s.gameTimeS,
+            }))].sort((a, b) => Math.abs(a.gameTimeS - kill.gameTimeS) - Math.abs(b.gameTimeS - kill.gameTimeS));
+            const tried = [];
+            for (const candidate of candidates) {
+              const offset = candidate.clockOffset;
+              if (tried.some(t => Math.abs(t - offset) <= 2)) continue;
+              if (current && Math.abs(current.clockOffset - offset) <= 2 &&
+                  Math.abs(kill.gameTimeS - candidate.gameTimeS) > 5) return current;
+              tried.push(offset);
+              const retry = await checkBadge(kill, offset);
+              if (retry?.precise) return retry;
+              if (tried.length === 3) break;
+            }
+            return null;
+          });
+          const checked = await runWithConcurrency(kills, 2, async (kill, index) => {
+            const offset = bracketClockEvent(recovered, kill.gameTimeS);
+            const event = recovered[index];
+            if (offset == null || (event && Math.abs(event.clockOffset - offset) <= 2)) return event;
+            return checkBadge(kill, offset);
+          });
+          const confirmed = checked.filter(Boolean);
+          if (confirmed.length) {
+            const base = confirmed[0].clockOffset;
+            const offsetTable = [{ fromGameTimeS: 0, offsetS: base, pauseDeltaS: 0 }];
+            for (const event of confirmed) {
+              const delta = event.clockOffset - offsetTable.at(-1).offsetS;
+              if (Math.abs(delta) > 2) offsetTable.push({
+                fromGameTimeS: event.gameTimeS, offsetS: event.clockOffset, pauseDeltaS: delta,
+              });
+            }
+            const matchedKills = confirmed.filter(k => k.precise).length;
+            return {
+              calibration: { offsetS: base, calibrated: true, clockSamples: samples.length,
+                onsetCalibrated: matchedKills === kills.length, confidence: confirmed.length / kills.length,
+                matchedKills, method: 'batch_clock' },
+              offsetTable, killsWithOffsets: confirmed,
+            };
+          }
+        }
+        const pauses = apiPauses && (clock?.table ?? apiPauses);
         const anchors = pauses ? kills.map(k => ({
           ...k, gameTimeS: k.gameTimeS + resolveOffsetFromTable(pauses, 0, k.gameTimeS),
         })) : kills;
-        const calibration = await calibrateMatchOffset(
+        const rawStart = startTimeUtcS - vodStartUtcS;
+        const badge = await calibrateMatchOffset(
           ffmpegInputPath, anchors, startTimeUtcS, vodStartUtcS,
-          { ...options, badgeCache, preMatchEstimateS: DEFAULT_PRE_MATCH_ESTIMATE_S,
-            searchRadiusS: isTwitch ? 5 : 22, maxKills: isTwitch ? 3 : 5 }
+          { ...options, badgeCache, clockOffsetS: clock?.base,
+            searchRadiusS: clock || isTwitch ? 5 : 22, maxKills: isTwitch ? 3 : 5 }
         );
+        // A weak flash must not override multiple independent clock readings.
+        const calibration = clock && (!badge.onsetCalibrated || Math.abs(badge.offsetS - clock.base) > 3)
+          ? { offsetS: clock.base, rawOffsetS: rawStart, deltaFromStartTimeS: clock.base - rawStart,
+              calibrated: true, onsetCalibrated: false, method: 'game_clock',
+              confidence: clock.count / clock.total, matchedKills: 0 }
+          : badge;
+        if (clock) calibration.clockSamples = clock.count;
+        if (kills.length && !clock && !calibration.onsetCalibrated) {
+          return { calibration, offsetTable: [], killsWithOffsets: [] };
+        }
         const offsetTable = pauses
           ? pauses.map(p => ({ ...p, offsetS: p.offsetS + calibration.offsetS }))
           : await calibratePauseOffsetTable(ffmpegInputPath, player, calibration.offsetS, options);
@@ -1428,12 +1551,29 @@ export async function analyzeVod({
           ? kills.map(k => ({ ...k, resolvedOffsetS: resolveOffsetFromTable(offsetTable, calibration.offsetS, k.gameTimeS) }))
               .filter(k => k.gameTimeS + k.resolvedOffsetS >= 0 && k.gameTimeS + k.resolvedOffsetS < video.durationS)
           : await resolveKillsWithPauseTable(ffmpegInputPath, kills, offsetTable, calibration.offsetS, options);
+        if (clock && calibration.onsetCalibrated) {
+          // Reuse already decoded windows for individual isolated kills. The
+          // first kill after a pause can differ from the match-wide median.
+          for (const kill of killsWithOffsets) {
+            const expected = kill.gameTimeS + kill.resolvedOffsetS;
+            if (kills.some(k => k.gameTimeS !== kill.gameTimeS && Math.abs(k.gameTimeS - kill.gameTimeS) <= 5)) continue;
+            const window = [...badgeCache.values()].find(w => w.start <= expected - 2.5 && w.end >= expected + 2.5);
+            if (!window) continue;
+            const hits = wideHudOnsets(await window.pending).filter(t => Math.abs(t - expected) <= 2.5);
+            if (hits.length === 1) kill.resolvedOffsetS = Math.round((hits[0] - kill.gameTimeS) * 10) / 10;
+          }
+        }
         return { calibration, offsetTable, killsWithOffsets };
       }
     );
     const { calibration, offsetTable, killsWithOffsets } = timing;
-    if (!calibration.onsetCalibrated) {
-      matchWarnings[i] = `Матч #${mId} — предварительные тайминги. При открытии клипа маркеры уточняются по видео автоматически.`;
+    if (fromBatch && killsWithOffsets.length < kills.length) {
+      matchWarnings[i] = `Матч #${mId} из ClickHouse. По видео удалось привязать ${killsWithOffsets.length} из ${kills.length} убийств.`;
+    }
+    if (kills.length && !calibration.onsetCalibrated && !calibration.clockSamples) {
+      missingAlignment = true;
+      matchWarnings[i] = `Матч #${mId} пропущен. Данные об убийствах получены, но по таймеру и значкам не удалось подтвердить время на видео.`;
+      return null;
     }
     const clips = mergeKillsIntoClips(killsWithOffsets, {
       matchId: mId,
@@ -1447,9 +1587,13 @@ export async function analyzeVod({
     });
 
     const pauseSource = Array.isArray(info.match_pauses) ? 'match_pauses' : 'pause_aware_death_banner';
-    const offsetMethod = offsetTable.length > 1 ? pauseSource : calibration.method;
+    const offsetMethod = calibration.clockSamples
+      ? (calibration.onsetCalibrated ? 'game_clock_and_badges' : 'game_clock')
+      : offsetTable.length > 1 ? pauseSource : calibration.method;
     return {
       matchId: Number(mId),
+      metadataSource: metadata.metadataSource,
+      saltStatus: metadata.saltStatus ?? null,
       heroId: player.hero_id ?? null,
       heroName: getHeroName(player.hero_id, heroMap),
       offsetS: calibration.offsetS,
@@ -1469,18 +1613,25 @@ export async function analyzeVod({
     };
   };
 
-  const matchesOut = await runAnalysisMatches(matchIds, { signal, allowSteam, onProgress: reportMatches }, async (id, index, workerSignal) => {
-    const match = await analyzeMatch(id, index, workerSignal);
+  const matchesOut = await runAnalysisMatches(matchIds, {
+    signal, allowSteam, onProgress: reportMatches, retryDelay: matchRetryDelay,
+    prepare: workerSignal => prepare(matchIds, workerSignal),
+  }, async (id, index, workerSignal, attempt) => {
+    const match = await analyzeMatch(id, index, workerSignal, attempt);
     throwIfAborted(workerSignal);
     if (match) onMatch?.({ index, total: totalMatches, result: makeResult([match]) });
     return match;
   });
 
   if (matchesOut.length === 0) {
+    if (metadataErrors.size && !missingAlignment) {
+      const failures = [...metadataErrors.values()];
+      throw failures.find(e => e.status !== 404) ?? failures[0];
+    }
     warnings.push(...matchWarnings.filter(Boolean));
-    if (warnings.length > 0 && !cleanMatchId) {
+    if (warnings.length > 0 && (!cleanMatchId || missingAlignment)) {
       const err = new Error(warnings.join(' '));
-      err.code = 'NOT_IN_S3';
+      err.code = missingAlignment ? 'SYNC_UNCONFIRMED' : 'NO_MATCHES';
       throw err;
     }
     throw new Error(`Игрок ${detectedSteamId3} не найден в указанных матчах (${matchIds.join(', ')}).`);
@@ -1686,7 +1837,7 @@ export async function switchMatchPlayer({
 
   const heroMap = await getHeroMap().catch(() => ({}));
   // Reads permanent local cache first — zero API hits!
-  const metadata = await fetchMatchMetadata(cleanMatchId, { allowSteam: false });
+  const metadata = await createMatchLoader({ reusePartial: true }).load(cleanMatchId);
   const info = getMatchInfo(metadata);
   const { player, kills } = extractKillsForPlayer(metadata, cleanSteamId3, heroMap);
   if (!player) {
@@ -1740,6 +1891,8 @@ export async function switchMatchPlayer({
   return {
     match: {
       matchId: Number(cleanMatchId),
+      metadataSource: metadata.metadataSource,
+      saltStatus: metadata.saltStatus ?? null,
       heroId: player.hero_id ?? null,
       heroName: getHeroName(player.hero_id, heroMap),
       offsetS: effectiveOffsetS,
